@@ -1,0 +1,68 @@
+title: Successful Login
+name: login_ok
+logsource:
+    product: cybertrace
+detection:
+    selection:
+        class_uid: 3002
+        activity_id: 1
+        status_id: 1
+    condition: selection
+---
+title: Script Interpreter Started
+name: interpreter_start
+logsource:
+    product: cybertrace
+detection:
+    selection:
+        class_uid: 1007
+        activity_id: 1
+        process_basename:
+            - powershell.exe
+            - pwsh.exe
+            - bash
+    condition: selection
+---
+title: Failed Login
+name: login_fail
+logsource:
+    product: cybertrace
+detection:
+    selection:
+        class_uid: 3002
+        activity_id: 1
+        status_id: 2
+    condition: selection
+---
+title: Login and Interpreter Activity for Same Principal
+name: login_shell
+status: test
+correlation:
+    type: temporal
+    rules:
+        - login_ok
+        - interpreter_start
+    aliases:
+        principal:
+            login_ok: target_user
+            interpreter_start: actor_user
+    group-by:
+        - host
+        - principal
+    timespan: 10m
+level: medium
+---
+title: Repeated Failed Logins for One Account
+name: failed_burst
+status: test
+correlation:
+    type: event_count
+    rules:
+        - login_fail
+    group-by:
+        - host
+        - target_user
+    timespan: 5m
+    condition:
+        gte: 5
+level: medium
