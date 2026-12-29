@@ -15,7 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .custody import (Case, append, check, digest, ensure_integrity, head, now,
                       sealed, sha, sources)
-from . import correlate, events, gaps
+from . import correlate, events, gaps, graph, report
 from .ingest import records
 from .normalize import normalize
 
@@ -254,6 +254,66 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                     disposition=disposition,
                 )
                 return {"case_id": resolved, **result}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
+
+    @api.get("/cases/{case_id}/graph")
+    def case_graph(case_id: str, include_suppressed: bool = False):
+        try:
+            with case.transaction() as db, case.analytics(db, materialize=True) as analytics:
+                resolved = resolve_case(db, case_id)
+                gap_result = gaps.detect_gaps(analytics)
+                corr_result = correlate.run_correlations(analytics, include_suppressed=include_suppressed)
+                result = graph.build_attack_graph(
+                    analytics, corr_result, gap_result, include_suppressed=include_suppressed
+                )
+                return {"case_id": resolved, **result}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
+
+    @api.get("/cases/{case_id}/report")
+    def case_report(case_id: str, format: str = "json"):
+        if format.lower() not in ("json", "md", "markdown", "csv"):
+            raise HTTPException(422, "UNSUPPORTED_FORMAT")
+        try:
+            with case.transaction() as db, case.analytics(db, materialize=True) as analytics:
+                resolved = resolve_case(db, case_id)
+                receipt = sealed(db)
+                current_head = head(db)
+                src_count = db.execute("SELECT count(*) FROM source_files").fetchone()[0]
+                total_raw_events = analytics.execute("SELECT count(*) FROM normalized_events").fetchone()[0]
+                gap_result = gaps.detect_gaps(analytics)
+                corr_result = correlate.run_correlations(analytics, include_suppressed=True)
+                graph_result = graph.build_attack_graph(
+                    analytics, corr_result, gap_result, include_suppressed=False
+                )
+                custody = {
+                    "verification_status": "UNANCHORED" if receipt else "UNSEALED",
+                    "integrity_ok": True,
+                    "sealed": receipt is not None,
+                    "bundle_sha256": receipt["bundle_sha256"] if receipt else None,
+                    "audit_chain_head": current_head,
+                    "source_file_count": src_count,
+                }
+                payload = report.build_report_payload(
+                    case_id=resolved,
+                    custody=custody,
+                    total_raw_events=total_raw_events,
+                    gap_result=gap_result,
+                    corr_result=corr_result,
+                    graph_result=graph_result,
+                )
+                body, media_type, filename, digest_hex = report.export_report(payload, format)
+                return Response(
+                    body,
+                    media_type=media_type,
+                    headers={
+                        "Content-Disposition": f'attachment; filename="{filename}"',
+                        "X-Content-SHA256": digest_hex,
+                        "X-Content-Type-Options": "nosniff",
+                        "Cache-Control": "no-store",
+                    },
+                )
         except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
             raise HTTPException(409, "INTEGRITY_FAILURE") from None
 
