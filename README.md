@@ -1,12 +1,43 @@
 # CyberTrace | SECURATHON’26 PS2
 
-**Phase 1 backend and synthetic case · 24 hours · offline workstation**
+**Offline Forensic Timeline, Gap Detection & Attack Graph Platform · zero AI/LLM inside the forensic engine**
 
-[Phase 1 setup and smoke tests](backend/README.md). Later phases remain specifications.
+CyberTrace ingests multi-source security logs into immutable Apache Parquet partitions indexed by DuckDB, anchors every custody transition in an append-only SQLite SHA-256 `audit_chain`, detects forensic blind spots (`GAP_EVENT`), runs parameterized Sigma v2-to-DuckDB SQL correlations, builds a deterministic NetworkX attack graph, and serves an interactive React + TypeScript + React Flow SOC console with evidence-locked exports (`JSON`, `Markdown`, and OWASP-safe `CSV`).
 
-Investigators should be able to select any claim, inspect its supporting records, and verify those bytes against the supplied bundle. The demo starts with a failed-login burst and ends with an explicitly qualified gap. No claim of compromise follows from a rule hit alone.
+**Zero LLM / AI inside CyberTrace:** All normalization, gap detection, rule correlation, graph construction, custody verification, and report generation are 100% offline and deterministic. Every claim, edge, and gap cites exact `event_id` and SHA-256 evidence hashes.
 
-[SQLite DDL](backend/schema.sql) · [REST contract](backend/API.md) · [Detection and gap logic](rules/analysis.md) · [Sigma YAML](rules/ps2.yml) · [Acceptance plan](tests/README.md) · [Fixture plan](sample_data/README.md) · [UI contract](frontend/README.md)
+## Production Stack
+
+| Layer | Technology |
+| --- | --- |
+| Backend API | Python 3.12, FastAPI, Uvicorn |
+| Event Analytics | DuckDB + Apache Parquet (Lean OCSF v1.9.0) |
+| Custody Ledger | SQLite (strictly append-only SHA-256 `audit_chain` + `source_files`) |
+| EVTX Parsing | `evtx` (`pyevtx-rs`) with exact binary span indexing |
+| Correlation Engine | Modular Sigma v2-to-DuckDB SQL (`backend/app/correlate.py`) |
+| Gap Detection | Deterministic runtime `GAP_EVENT` scanner (`backend/app/gaps.py`) |
+| Attack Graph | NetworkX `MultiDiGraph` (`backend/app/graph.py`) |
+| Report Exporter | JSON, Markdown & OWASP-safe RFC 4180 CSV (`backend/app/report.py`) |
+| Frontend UI | React 19, TypeScript, Tailwind CSS v4, Vite, `@xyflow/react` (React Flow), `lucide-react` |
+
+## Local Startup (Two Commands)
+
+1. **Start Backend (FastAPI on `http://127.0.0.1:8000`):**
+   ```powershell
+   $env:CYBERTRACE_TOKEN = "local-dev-token"
+   .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+   ```
+2. **Start Frontend (Vite on `http://127.0.0.1:5173`):**
+   ```powershell
+   cd frontend; npm run dev
+   ```
+3. Open `http://127.0.0.1:5173`, enter `local-dev-token` in the top-right `CYBERTRACE_TOKEN` field, and click **Load Case**.
+
+### API Endpoints
+- Phase 1 custody & evidence: `POST /ingest`, `POST /seal`, `GET /manifest`, `POST /verify`, `GET /events/{event_id}`, `GET /events/{event_id}/raw`
+- Phase 2 detection, graph & reports: `GET /cases/{case_id}/gaps`, `GET /cases/{case_id}/correlations`, `GET /cases/{case_id}/graph`, `GET /cases/{case_id}/report?format=json|md|csv`
+
+[Backend guide](backend/README.md) · [SQLite DDL](backend/schema.sql) · [REST contract](backend/API.md) · [Detection and gap logic](rules/analysis.md) · [Sigma YAML](rules/ps2.yml) · [Acceptance plan](tests/README.md) · [Fixture plan](sample_data/README.md) · [UI contract](frontend/README.md)
 
 ## Target monorepo
 
