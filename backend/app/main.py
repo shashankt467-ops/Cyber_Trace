@@ -7,13 +7,15 @@ import sqlite3
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
+import duckdb
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .custody import (Case, append, check, digest, ensure_integrity, head, now,
-                      record_digest, sealed, sha, sources)
+                      sealed, sha, sources)
+from . import events
 from .ingest import records
 from .normalize import normalize
 
@@ -34,42 +36,46 @@ def clean(value):
     return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", value)[:512]
 
 
-def stage(db, actor, source_id, upload, data, origin, method, zone, hint):
+def stage(case, db, created, actor, source_id, upload, data, origin, method, zone, hint):
     name = clean(upload.filename or "unknown")
-    db.execute("INSERT INTO source_files VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-               (source_id, name, len(data), sha(data), now(), actor, clean(origin),
-                "pending", "1", 0, "{}"))
+    acquired = now()
     parsers = set()
     sample_ids = []
     ambiguous = 0
-    for record in records(data, name):
-        eid = str(uuid5(UUID(source_id), f"{record.offset}:{len(record.payload)}"))
-        if len(sample_ids) < 5:
-            sample_ids.append(eid)
-        parsers.add(record.parser)
-        projection = normalize(record, eid, source_id, zone, hint)
-        ambiguous += int("AMBIGUOUS" in json.loads(projection[-1])["flags"])
-        db.execute("INSERT INTO raw_events VALUES(?,?,?,?,?,?,?,?,?)",
-                   (eid, source_id, record.offset, len(record.payload), record.ordinal,
-                    record.kind, record.payload, sha(record.payload), 0))
-        db.execute("INSERT INTO normalized_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   projection)
+    namespace = UUID(source_id)
+
+    def rows():
+        nonlocal ambiguous
+        for record in records(data, name):
+            size = len(record.payload)
+            eid = str(uuid5(namespace, f"{record.offset}:{size}"))
+            if len(sample_ids) < 5:
+                sample_ids.append(eid)
+            parsers.add(record.parser)
+            event = normalize(record, eid, source_id, zone, hint)
+            ambiguous += int("AMBIGUOUS" in json.loads(event["metadata"])["flags"])
+            yield dict(event, byte_offset=record.offset, byte_length=size,
+                       ordinal=record.ordinal, locator_kind=record.kind,
+                       sha256=sha(record.payload), recovered=0)
+
+    part_hashes = events.write_parts(case, source_id, rows(), created)
     if not parsers:
         raise HTTPException(422, "NO_RECORDS")
     fallback = "generic_text" in parsers
     parser = next(iter(parsers)) if len(parsers) == 1 else "mixed"
     errors = []
-    record_hash, count = record_digest(db, source_id, data, errors)
+    record_hash, count = events.record_digest(case, source_id, data, errors)
     ensure_integrity(errors)
     warnings = (["UNKNOWN_FORMAT"] if fallback else []) + (["TIME_AMBIGUOUS"] if ambiguous else [])
     details = dict(records=count, records_digest=record_hash, transfer_method=clean(method),
                    source_tz=zone, host_hint=hint, ambiguous=ambiguous, warnings=warnings)
-    db.execute("UPDATE source_files SET parser=?,fallback_used=?,details=? WHERE source_file_id=?",
-               (parser, int(fallback), json.dumps(details), source_id))
+    db.execute("INSERT INTO source_files VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+               (source_id, name, len(data), sha(data), acquired, actor, clean(origin),
+                parser, "1", int(fallback), json.dumps(details)))
     source = dict(db.execute("SELECT * FROM source_files WHERE source_file_id=?", (source_id,)).fetchone())
     source["details"] = details
     append(db, actor, "ingest", {"source_file_id": source_id, "source_digest": digest(source),
-                                 "sha256": source["sha256"]})
+                                 "sha256": source["sha256"], "parquet_sha256": part_hashes})
     return dict(source_file_id=source_id, parser=parser, fallback_used=fallback, records=count,
                 ambiguous=ambiguous, warnings=warnings, sha256=source["sha256"],
                 sample_event_ids=sample_ids, quarantined=0, recovery="disabled")
@@ -101,10 +107,10 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                recover: bool = Form(False)):
         if recover:
             raise HTTPException(422, "RECOVERY_UNAVAILABLE")
-        created, results = [], []
+        results = []
         total = 0
         try:
-            with case.transaction(write=True) as db:
+            with case.ingest_transaction() as (db, created):
                 if sealed(db):
                     raise HTTPException(409, "ALREADY_SEALED")
                 for upload in files:
@@ -115,19 +121,15 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                     sid = str(uuid4())
                     path = case.evidence(sid)
                     with path.open("xb") as out:
-                        created.append(path)
+                        created.append((sid, "evidence"))
                         out.write(data)
                         out.flush()
                         os.fsync(out.fileno())
-                    results.append(stage(db, actor, sid, upload, data, origin,
-                                         transfer_method, source_tz, host_hint))
+                    results.append(stage(case, db, created, actor, sid, upload, data,
+                                         origin, transfer_method, source_tz, host_hint))
                 checkpoint = head(db)
-        except Exception as exc:
-            for path in created:
-                case.evidence(path.name).unlink(missing_ok=True)
-            if isinstance(exc, (ValueError, RecursionError, OverflowError)):
-                raise HTTPException(422, "INVALID_INPUT") from None
-            raise
+        except (ValueError, RecursionError, OverflowError):
+            raise HTTPException(422, "INVALID_INPUT") from None
         return dict(files=results, fallback_used=any(r["fallback_used"] for r in results),
                     checkpoint=checkpoint)
 
@@ -156,26 +158,24 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
             return {**receipt, "checkpoint": head(db)}
 
     def event_data(event_id):
-        with case.transaction() as db:
-            row = db.execute("""SELECT n.*, r.byte_offset, r.byte_length, r.ordinal, r.locator_kind,
-                r.sha256, r.payload, s.original_name, s.sha256 AS source_sha256
-                FROM normalized_events n JOIN raw_events r USING(event_id,source_file_id)
-                JOIN source_files s USING(source_file_id) WHERE n.event_id=?""",
-                             (str(event_id),)).fetchone()
-            if not row:
-                raise HTTPException(404, "UNKNOWN_EVENT")
-            obj = dict(row)
-            raw = obj.pop("payload")
-            try:
+        try:
+            with case.transaction() as db, case.analytics(db) as analytics:
+                obj = events.lookup(analytics, event_id)
+                if not obj:
+                    raise HTTPException(404, "UNKNOWN_EVENT")
+                source = db.execute("SELECT original_name, sha256 FROM source_files WHERE source_file_id=?",
+                                    (obj["source_file_id"],)).fetchone()
+                obj.update(original_name=source["original_name"], source_sha256=source["sha256"])
                 data = case.evidence(obj["source_file_id"]).read_bytes()
                 start = obj["byte_offset"]
+                raw = data[start:start + obj["byte_length"]]
                 if (sha(data) != obj["source_sha256"] or sha(raw) != obj["sha256"]
-                        or raw != data[start:start + obj["byte_length"]]):
+                        or len(raw) != obj["byte_length"]):
                     raise HTTPException(409, "INTEGRITY_FAILURE")
                 obj["metadata"] = json.loads(obj["metadata"])
-            except (OSError, ValueError):
-                raise HTTPException(409, "INTEGRITY_FAILURE") from None
-            return obj, raw
+                return obj, raw
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
 
     @api.get("/events/{event_id}")
     def event(event_id: UUID):

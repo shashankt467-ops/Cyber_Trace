@@ -5,6 +5,21 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import pyarrow as pa
+
+# Keep even all-null columns typed identically in every source partition.
+EVENT_SCHEMA = pa.schema([
+    ("event_id", pa.string()), ("source_file_id", pa.string()),
+    ("category_uid", pa.int32()), ("class_uid", pa.int32()),
+    ("activity_id", pa.int32()), ("type_uid", pa.int32()),
+    ("status_id", pa.int32()), ("time", pa.int64()),
+    ("raw_ts_string", pa.string()), ("source_tz", pa.string()),
+    ("host", pa.string()), ("actor_user", pa.string()),
+    ("process_parent", pa.string()), ("process_entity_id", pa.string()),
+    ("file_hash_sha256", pa.string()), ("network_community_id", pa.string()),
+    ("metadata", pa.string()),
+])
+
 CLASSES = {"auth": 3002, "login": 3002, "process": 1007, "file": 1001, "network": 4001}
 AUDIT = {"EXECVE": 1007, "PATH": 1001, "USER_LOGIN": 3002, "USER_AUTH": 3002,
          "SOCKADDR": 4001}
@@ -76,7 +91,8 @@ def normalize(record, event_id, source_id, zone, host_hint):
     flags = []
     meta = {k: v for k, v in fields.items() if k not in {
         "timestamp", "host", "actor_user", "process_parent", "process_entity_id",
-        "network_community_id", "file_hash_sha256", "source_tz", "flags", "clock_jump_ms"}}
+        "network_community_id", "file_hash_sha256", "source_tz", "flags",
+        "clock_jump_ms", "clock_change"}}
     if stamp is None:
         flags.extend(["AMBIGUOUS", "ORDER_UNCERTAIN"])
     security_jump = code == "4616" and provider in (
@@ -106,9 +122,15 @@ def normalize(record, event_id, source_id, zone, host_hint):
     if sha and not re.fullmatch("[0-9a-fA-F]{64}", sha):
         meta["invalid_file_hash"] = sha
         sha = None
-    return (event_id, source_id, cls // 1000, cls, activity, cls * 100 + activity, outcome,
-            stamp, raw, tz, get("host", "hostname", "Computer") or host_hint,
-            get("actor_user", "SubjectUserName", "User", "user", "auid"),
-            get("process_parent", "ParentProcessGuid"), get("process_entity_id", "ProcessGuid"),
-            sha.lower() if sha else None, get("network_community_id", "community_id"),
-            json.dumps(meta, sort_keys=True, allow_nan=False))
+    return dict(
+        event_id=event_id, source_file_id=source_id, category_uid=cls // 1000,
+        class_uid=cls, activity_id=activity, type_uid=cls * 100 + activity,
+        status_id=outcome, time=stamp, raw_ts_string=raw, source_tz=tz,
+        host=get("host", "hostname", "Computer") or host_hint,
+        actor_user=get("actor_user", "SubjectUserName", "User", "user", "auid"),
+        process_parent=get("process_parent", "ParentProcessGuid"),
+        process_entity_id=get("process_entity_id", "ProcessGuid"),
+        file_hash_sha256=sha.lower() if sha else None,
+        network_community_id=get("network_community_id", "community_id"),
+        metadata=json.dumps(meta, sort_keys=True, allow_nan=False),
+    )

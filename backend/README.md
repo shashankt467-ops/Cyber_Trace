@@ -14,14 +14,34 @@ $env:CYBERTRACE_ACTOR = $env:USERNAME
 
 Choose a fresh private directory for each case. Without a home override, the server uses .cybertrace under its working directory. All six routes require a Bearer token. Without CYBERTRACE_TOKEN access is denied. Use one local worker. Do not expose to the network.
 
+## Case storage
+
+- SQLite holds immutable source manifests and the append-only custody chain. The seal and checkpoint history live in that chain.
+- Each source UUID identifies the original bytes in `evidence/<uuid>`, a typed Lean OCSF projection in `events/<uuid>.parquet` and the exact byte offsets, lengths and record hashes in `provenance/<uuid>.parquet`.
+- Ingest flushes both partitions before committing their SHA-256 hashes to the chain. Failed requests roll back the batch. After a hard interruption, unregistered files may remain on disk. DuckDB only reads paths registered in validated receipts.
+- Embedded DuckDB reads the two Parquet sets as normalized_events and raw_events. Each analytics session checks the chain and partition hashes before opening the views. Extension downloads and external paths are disabled.
+- For internal queries, open `case.transaction() as db` and `case.analytics(db) as analytics` together. `events.timeline(analytics, from_ms=start, to_ms=end, clock_jumps=True)` uses a half-open UTC interval. Host, class_uid and literal metadata search filters are optional. Use `materialize=True` on the analytics context for repeated scans when the projection fits in RAM. The session releases that copy on close.
+
+## Existing SQLite cases
+
+Empty v1 databases upgrade on first open. Stop the old server before migrating a populated Phase 1 case. Use a fresh destination with an existing parent outside the source directory.
+
+~~~powershell
+.venv\Scripts\python -m backend.app.migrate C:\Cases\original C:\Cases\hybrid
+~~~
+
+The command reads the original case in read-only mode and checks the copied evidence against the original digests before publishing the destination. It preserves event IDs, the original seal and the chain, then appends a storage_upgrade receipt. It rejects cases with later-phase analysis results. Compare the printed previous head with the independently trusted checkpoint before trusting the new checkpoint. Save the new checkpoint separately and point CYBERTRACE_HOME and CYBERTRACE_CHECKPOINT at the new case and checkpoint.
+
 ## Smoke test without starting a server
 
 ~~~powershell
 $env:EVTX_FIXTURE = '.venv/test-security.evtx'
-.venv\Scripts\python -m pytest tests/test_core.py -q -s
+.venv\Scripts\python -m pytest -q -s
 ~~~
 
 The optional EVTX test uses the [Rust evtx project's security.evtx](https://github.com/omerbenamram/evtx/blob/master/samples/security.evtx). Leave EVTX_FIXTURE unset to skip that test if absent. Tests use temporary databases and FastAPI TestClient. They do not populate your active case.
+
+The timing test runs the same UTC class and status aggregation on 5,015 events in DuckDB over Parquet, a session-local DuckDB table and the original indexed SQLite schema in memory. It checks result equality and prints median query time over 11 warm runs. This excludes ingestion, session setup, materialization, integrity checks and HTTP overhead.
 
 ## Requests
 
