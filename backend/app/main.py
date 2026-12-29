@@ -15,7 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .custody import (Case, append, check, digest, ensure_integrity, head, now,
                       sealed, sha, sources)
-from . import events
+from . import correlate, events, gaps
 from .ingest import records
 from .normalize import normalize
 
@@ -220,6 +220,42 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                 return result
         except (sqlite3.Error, ValueError, KeyError, TypeError, OSError, RecursionError, OverflowError):
             return dict(status="FAIL", integrity_ok=False, mismatches=["unreadable_case_or_checkpoint"])
+
+    def resolve_case(db, case_id):
+        cleaned = clean(case_id)
+        allowed = {"default", case.root.name}
+        receipt = sealed(db)
+        if receipt:
+            allowed.add(receipt["manifest"]["bundle_id"])
+        if cleaned not in allowed:
+            raise HTTPException(404, "UNKNOWN_CASE")
+        return cleaned
+
+    @api.get("/cases/{case_id}/gaps")
+    def case_gaps(case_id: str, kind: str | None = None, host: str | None = None):
+        try:
+            with case.transaction() as db, case.analytics(db, materialize=True) as analytics:
+                resolved = resolve_case(db, case_id)
+                result = gaps.detect_gaps(analytics, kind=kind, host=host)
+                return {"case_id": resolved, **result}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
+
+    @api.get("/cases/{case_id}/correlations")
+    def case_correlations(case_id: str, include_suppressed: bool = True,
+                          rule_id: str | None = None, disposition: str | None = None):
+        try:
+            with case.transaction() as db, case.analytics(db, materialize=True) as analytics:
+                resolved = resolve_case(db, case_id)
+                result = correlate.run_correlations(
+                    analytics,
+                    include_suppressed=include_suppressed,
+                    rule_id=rule_id,
+                    disposition=disposition,
+                )
+                return {"case_id": resolved, **result}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
 
     return api
 
