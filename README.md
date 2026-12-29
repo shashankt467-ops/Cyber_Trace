@@ -1,6 +1,8 @@
 # CyberTrace | SECURATHON’26 PS2
 
-**Blueprint and contracts only · 24 hours · offline workstation**
+**Phase 1 backend and synthetic case · 24 hours · offline workstation**
+
+[Phase 1 setup and smoke tests](backend/README.md). Later phases remain specifications.
 
 Investigators should be able to select any claim, inspect its supporting records, and verify those bytes against the supplied bundle. The demo starts with a failed-login burst and ends with an explicitly qualified gap. No claim of compromise follows from a rule hit alone.
 
@@ -8,7 +10,7 @@ Investigators should be able to select any claim, inspect its supporting records
 
 ## Target monorepo
 
-Only the linked specifications exist in this handoff. The remaining paths are proposed build locations.
+The tree describes the target build. Phase 1 uses flat modules under backend/app.
 
 ```
 /backend       Python 3.12, FastAPI, SQLite, evtx (pyevtx-rs)

@@ -2,6 +2,8 @@
 
 Planned tests for implementation. Run disconnected on Python 3.12 and the pinned Windows build.
 
+Include Security 4612 audit queue exhaustion and a provider-mismatch negative case in the gap suite.
+
 | Gate | Required assertion |
 |---|---|
 | Schema | Fresh migration, 16 core fields + metadata, wrong source pair, out-of-bounds span, malformed JSON, dangling or cross-owner first_ref, digest mismatch and reasonless suppression fail. Valid cited finding and gap commit. |

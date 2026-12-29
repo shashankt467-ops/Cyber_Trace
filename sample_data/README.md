@@ -1,6 +1,13 @@
 # Offline fixture plan
 
-Synthetic inputs only. No live collection. These are specifications for phase 1, not supplied evidence.
+Synthetic inputs only. No live collection. Run `python sample_data/synthetic/generate_case.py`
+to regenerate the five ignored files in `sample_data/synthetic/case/`. The generator writes
+5,000 routine events, ten linked attack events, one inert hostile row and four Windows records.
+The Windows stream is JSONL with record IDs 100, 101, 102 and 119. The first two describe
+a benign restart. The third jumps back 47 seconds in +05:30 and the last reports a log clear.
+The current case starts at midnight UTC on January 15, 2026. Attack activity begins at 02:00 UTC.
+
+## Additional planned test scenarios
 
 | UTC on one demo day | Input | Expected observation |
 |---|---|---|

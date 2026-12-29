@@ -1,0 +1,228 @@
+"""CyberTrace Phase 1. Start with uvicorn backend.app.main:app --host 127.0.0.1."""
+import json
+import os
+import re
+import secrets
+import sqlite3
+from pathlib import Path
+from uuid import UUID, uuid4, uuid5
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .custody import (Case, append, check, digest, ensure_integrity, head, now,
+                      record_digest, sealed, sha, sources)
+from .ingest import records
+from .normalize import normalize
+
+LIMIT = 128 * 1024 * 1024
+
+
+class Seal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_file_ids: list[UUID] = Field(min_length=1)
+
+
+class Verify(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bundle_sha256: str | None = Field(None, pattern="^[a-f0-9]{64}$")
+
+
+def clean(value):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", "", value)[:512]
+
+
+def stage(db, actor, source_id, upload, data, origin, method, zone, hint):
+    name = clean(upload.filename or "unknown")
+    db.execute("INSERT INTO source_files VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+               (source_id, name, len(data), sha(data), now(), actor, clean(origin),
+                "pending", "1", 0, "{}"))
+    parsers = set()
+    sample_ids = []
+    ambiguous = 0
+    for record in records(data, name):
+        eid = str(uuid5(UUID(source_id), f"{record.offset}:{len(record.payload)}"))
+        if len(sample_ids) < 5:
+            sample_ids.append(eid)
+        parsers.add(record.parser)
+        projection = normalize(record, eid, source_id, zone, hint)
+        ambiguous += int("AMBIGUOUS" in json.loads(projection[-1])["flags"])
+        db.execute("INSERT INTO raw_events VALUES(?,?,?,?,?,?,?,?,?)",
+                   (eid, source_id, record.offset, len(record.payload), record.ordinal,
+                    record.kind, record.payload, sha(record.payload), 0))
+        db.execute("INSERT INTO normalized_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   projection)
+    if not parsers:
+        raise HTTPException(422, "NO_RECORDS")
+    fallback = "generic_text" in parsers
+    parser = next(iter(parsers)) if len(parsers) == 1 else "mixed"
+    errors = []
+    record_hash, count = record_digest(db, source_id, data, errors)
+    ensure_integrity(errors)
+    warnings = (["UNKNOWN_FORMAT"] if fallback else []) + (["TIME_AMBIGUOUS"] if ambiguous else [])
+    details = dict(records=count, records_digest=record_hash, transfer_method=clean(method),
+                   source_tz=zone, host_hint=hint, ambiguous=ambiguous, warnings=warnings)
+    db.execute("UPDATE source_files SET parser=?,fallback_used=?,details=? WHERE source_file_id=?",
+               (parser, int(fallback), json.dumps(details), source_id))
+    source = dict(db.execute("SELECT * FROM source_files WHERE source_file_id=?", (source_id,)).fetchone())
+    source["details"] = details
+    append(db, actor, "ingest", {"source_file_id": source_id, "source_digest": digest(source),
+                                 "sha256": source["sha256"]})
+    return dict(source_file_id=source_id, parser=parser, fallback_used=fallback, records=count,
+                ambiguous=ambiguous, warnings=warnings, sha256=source["sha256"],
+                sample_event_ids=sample_ids, quarantined=0, recovery="disabled")
+
+
+def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
+    case = Case(root)
+
+    def authorize(request: Request):
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            raise HTTPException(403, "INVALID_ORIGIN")
+        if not token or not secrets.compare_digest(request.headers.get("authorization", "").encode(),
+                                                   f"Bearer {token}".encode()):
+            raise HTTPException(401, "BEARER_REQUIRED")
+
+    api = FastAPI(title="CyberTrace", version="1.0", dependencies=[Depends(authorize)],
+                  docs_url=None, redoc_url=None, openapi_url=None)
+    api.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
+
+    @api.exception_handler(HTTPException)
+    async def error(request, exc):
+        return JSONResponse({"error": {"code": exc.detail}}, status_code=exc.status_code)
+
+    @api.post("/ingest", status_code=201)
+    def ingest(files: list[UploadFile] = File(alias="files[]"),
+               origin: str = Form(min_length=1), transfer_method: str = Form(min_length=1),
+               source_tz: str | None = Form(None), host_hint: str | None = Form(None),
+               recover: bool = Form(False)):
+        if recover:
+            raise HTTPException(422, "RECOVERY_UNAVAILABLE")
+        created, results = [], []
+        total = 0
+        try:
+            with case.transaction(write=True) as db:
+                if sealed(db):
+                    raise HTTPException(409, "ALREADY_SEALED")
+                for upload in files:
+                    data = upload.file.read(LIMIT + 1)
+                    total += len(data)
+                    if len(data) > LIMIT or total > 4 * LIMIT:
+                        raise HTTPException(413, "UPLOAD_LIMIT")
+                    sid = str(uuid4())
+                    path = case.evidence(sid)
+                    with path.open("xb") as out:
+                        created.append(path)
+                        out.write(data)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    results.append(stage(db, actor, sid, upload, data, origin,
+                                         transfer_method, source_tz, host_hint))
+                checkpoint = head(db)
+        except Exception as exc:
+            for path in created:
+                case.evidence(path.name).unlink(missing_ok=True)
+            if isinstance(exc, (ValueError, RecursionError, OverflowError)):
+                raise HTTPException(422, "INVALID_INPUT") from None
+            raise
+        return dict(files=results, fallback_used=any(r["fallback_used"] for r in results),
+                    checkpoint=checkpoint)
+
+    @api.post("/seal", status_code=201)
+    def seal(request: Seal):
+        with case.transaction(write=True) as db:
+            if sealed(db):
+                raise HTTPException(409, "ALREADY_SEALED")
+            files = sources(db)
+            if sorted(map(str, request.source_file_ids)) != [f["source_file_id"] for f in files]:
+                raise HTTPException(409, "SOURCE_SET_MISMATCH")
+            errors, hashes, _ = check(case, db)
+            ensure_integrity(errors)
+            manifest = dict(version=1, bundle_id=str(uuid4()), files=files)
+            receipt = dict(manifest=manifest, bundle_sha256=digest(manifest),
+                           records_sha256=digest(hashes))
+            checkpoint = append(db, actor, "seal", receipt)
+            return dict(**receipt, bundle_id=manifest["bundle_id"], checkpoint=checkpoint)
+
+    @api.get("/manifest")
+    def manifest():
+        with case.transaction() as db:
+            receipt = sealed(db)
+            if not receipt:
+                raise HTTPException(409, "NOT_SEALED")
+            return {**receipt, "checkpoint": head(db)}
+
+    def event_data(event_id):
+        with case.transaction() as db:
+            row = db.execute("""SELECT n.*, r.byte_offset, r.byte_length, r.ordinal, r.locator_kind,
+                r.sha256, r.payload, s.original_name, s.sha256 AS source_sha256
+                FROM normalized_events n JOIN raw_events r USING(event_id,source_file_id)
+                JOIN source_files s USING(source_file_id) WHERE n.event_id=?""",
+                             (str(event_id),)).fetchone()
+            if not row:
+                raise HTTPException(404, "UNKNOWN_EVENT")
+            obj = dict(row)
+            raw = obj.pop("payload")
+            try:
+                data = case.evidence(obj["source_file_id"]).read_bytes()
+                start = obj["byte_offset"]
+                if (sha(data) != obj["source_sha256"] or sha(raw) != obj["sha256"]
+                        or raw != data[start:start + obj["byte_length"]]):
+                    raise HTTPException(409, "INTEGRITY_FAILURE")
+                obj["metadata"] = json.loads(obj["metadata"])
+            except (OSError, ValueError):
+                raise HTTPException(409, "INTEGRITY_FAILURE") from None
+            return obj, raw
+
+    @api.get("/events/{event_id}")
+    def event(event_id: UUID):
+        return event_data(event_id)[0]
+
+    @api.get("/events/{event_id}/raw")
+    def raw(event_id: UUID):
+        obj, payload = event_data(event_id)
+        return Response(payload, media_type="application/octet-stream", headers={
+            "Content-Disposition": f'attachment; filename="{event_id}.bin"',
+            "X-Content-SHA256": obj["sha256"], "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store"})
+
+    @api.post("/verify")
+    def verify(request: Verify = Verify()):
+        try:
+            with case.transaction(write=True) as db:
+                receipt = sealed(db)
+                if not receipt:
+                    return dict(status="FAIL", integrity_ok=False, mismatches=["missing_seal"])
+                errors, hashes, count = check(case, db, receipt)
+                current = head(db)
+                if request.bundle_sha256 and request.bundle_sha256 != receipt["bundle_sha256"]:
+                    errors.append("bundle_sha256")
+                checkpoint_status = "MISSING"
+                if trusted_checkpoint:
+                    expected = json.loads(Path(trusted_checkpoint).read_text(encoding="utf-8-sig"))
+                    known = db.execute("SELECT entry_hash FROM audit_chain WHERE seq=?",
+                                       (expected["seq"],)).fetchone()
+                    if not known or expected["entry_hash"] != known[0]:
+                        errors.append("checkpoint")
+                        checkpoint_status = "MISMATCH"
+                    else:
+                        checkpoint_status = "MATCH" if expected == current else "PREFIX_ONLY"
+                status = "FAIL" if errors else "PASS" if checkpoint_status == "MATCH" else "UNANCHORED"
+                result = dict(status=status, integrity_ok=not errors, mismatches=errors,
+                              checked_through=current, files=len(hashes), records=count,
+                              checks=["sqlite", "schema", "manifest", "files", "records", "audit_chain"],
+                              checkpoint_status=checkpoint_status)
+                if not errors:
+                    result["checkpoint"] = append(db, actor, "verify", {"status": status})
+                return result
+        except (sqlite3.Error, ValueError, KeyError, TypeError, OSError, RecursionError, OverflowError):
+            return dict(status="FAIL", integrity_ok=False, mismatches=["unreadable_case_or_checkpoint"])
+
+    return api
+
+
+app = create_app(os.getenv("CYBERTRACE_HOME", ".cybertrace"), os.getenv("CYBERTRACE_TOKEN"),
+                 os.getenv("CYBERTRACE_ACTOR", "local-operator"), os.getenv("CYBERTRACE_CHECKPOINT"))

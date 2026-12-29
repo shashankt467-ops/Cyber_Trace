@@ -45,6 +45,8 @@ for each primary record e:
         emit CLEAR_OBSERVED citing e and affected channel
     if Security/Eventlog 1101, 1104 or 1108:
         emit DROPPED, FULL or PROCESSING_ERROR respectively citing e
+    if Security/Microsoft-Windows-Security-Auditing 4612:
+        emit AUDIT_QUEUE_EXHAUSTED citing e (lost audits, unknown count)
     if Security/Auditing 4719:
         emit POLICY_CHANGE citing e and subcategory delta
         distinguish reduced coverage from enabled or unknown change
