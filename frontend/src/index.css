@@ -1,0 +1,47 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Dark high-contrast React Flow controls & minimap overrides */
+.react-flow__controls {
+  border: 1px solid rgb(51 65 85);
+  border-radius: 0.5rem;
+  overflow: hidden;
+  background: rgb(15 23 42);
+}
+
+.react-flow__controls-button {
+  background: rgb(15 23 42);
+  border-bottom: 1px solid rgb(30 41 59);
+  color: rgb(226 232 240);
+  fill: rgb(226 232 240);
+}
+
+.react-flow__controls-button:hover {
+  background: rgb(30 41 59);
+}
+
+.react-flow__minimap {
+  background: rgb(15 23 42 / 0.92);
+  border: 1px solid rgb(51 65 85);
+  border-radius: 0.5rem;
+}
+
+.react-flow__attribution {
+  display: none;
+}
