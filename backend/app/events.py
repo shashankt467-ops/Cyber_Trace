@@ -115,6 +115,45 @@ def lookup(db, event_id):
     return dict(zip([field[0] for field in db.description], row)) if row else None
 
 
+def validate_citations(db, claims, edges=()):
+    """Resolve each citation against the case's hash-checked provenance, in one batch."""
+    references = {}
+    owners = set()
+    claim_ids = set()
+    for claim in claims:
+        refs = claim.get("evidence_refs")
+        owner = claim.get("finding_id") or claim.get("gap_id")
+        if not owner or owner in claim_ids or not isinstance(refs, list) or not refs:
+            raise ValueError("missing evidence")
+        claim_ids.add(owner)
+        if claim.get("disposition") == "SUPPRESSED":
+            policy = claim.get("suppression")
+            if not isinstance(policy, dict) or not all(
+                    isinstance(policy.get(key), str) and policy[key].strip()
+                    for key in ("policy_id", "version", "reason")):
+                raise ValueError("missing suppression reason")
+        for ref in refs:
+            if not isinstance(ref, dict) or not ref.get("role"):
+                raise ValueError("invalid evidence")
+            eid = ref["event_id"]
+            locator = tuple(ref[k] for k in RAW_SCHEMA.names[1:-1])
+            if references.setdefault(eid, locator) != locator:
+                raise ValueError("inconsistent evidence")
+            owners.add((owner, eid, ref["sha256"]))
+    for edge in edges:
+        data = edge["data"]
+        owner = data.get("finding_id") or data.get("gap_id")
+        if (owner, edge["event_id"], edge["sha256"]) not in owners:
+            raise ValueError("uncited edge")
+    if references:
+        rows = db.execute("""
+            SELECT event_id, source_file_id, byte_offset, byte_length, ordinal, locator_kind, sha256
+            FROM raw_events WHERE event_id IN (SELECT unnest(?))
+        """, [list(references)]).fetchall()
+        if len(rows) != len(references) or any(references[row[0]] != row[1:] for row in rows):
+            raise ValueError("unverified evidence")
+
+
 def timeline(db, *, from_ms=None, to_ms=None, host=None, class_uid=None, search=None,
              clock_jumps=False, limit=100):
     """UTC milliseconds, half-open interval, literal search and stable ordering."""

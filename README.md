@@ -1,97 +1,109 @@
-# CyberTrace | SECURATHON’26 PS2
+# CyberTrace
 
-**Offline Forensic Timeline, Gap Detection & Attack Graph Platform · zero AI/LLM inside the forensic engine**
+**Digital Forensics Investigation Assistant** · SECURATHON ’26 · PS2 · Cyber Defence & Threat Intelligence
 
-CyberTrace ingests multi-source security logs into immutable Apache Parquet partitions indexed by DuckDB, anchors every custody transition in an append-only SQLite SHA-256 `audit_chain`, detects forensic blind spots (`GAP_EVENT`), runs parameterized Sigma v2-to-DuckDB SQL correlations, builds a deterministic NetworkX attack graph, and serves an interactive React + TypeScript + React Flow SOC console with evidence-locked exports (`JSON`, `Markdown`, and OWASP-safe `CSV`).
+[Investigate the demo](docs/CASE.md) · [Run locally](#run-locally) · [Explore the API](backend/API.md) · [Review the tests](tests/SECURITY_REVIEW.md)
 
-**Zero LLM / AI inside CyberTrace:** All normalization, gap detection, rule correlation, graph construction, custody verification, and report generation are 100% offline and deterministic. Every claim, edge, and gap cites exact `event_id` and SHA-256 evidence hashes.
+CyberTrace reconstructs an incident from login, process, file and network records. Follow a finding back to the original bytes, see where evidence is missing and check whether a clock change could have altered the order of events. Analysis runs locally without a cloud service or language model.
 
-## Production Stack
+## Investigate a case
 
-| Layer | Technology |
+At 02:06 UTC, a login succeeds after five failures. Almost four hours later, a process connects to a new destination. **What evidence connects the two?**
+
+| Raw records | Active findings | Suppressed matches | Evidence gaps |
+| ---: | ---: | ---: | ---: |
+| 5,015 | 5 | 2,501 | 3 |
+
+```mermaid
+flowchart LR
+    A["02:06 UTC<br/>Login succeeds"] -->|Session S| B["02:08<br/>PowerShell"]
+    B -->|Writes| C["02:15<br/>stage.exe"]
+    C -->|Same SHA-256| D["06:00<br/>Process Q"]
+    D -->|Connects| E["06:02<br/>203.0.113.8"]
+    classDef account fill:#103b47,stroke:#45daca,color:#e3fffa
+    classDef process fill:#202d58,stroke:#84adff,color:#f0f6ff
+    classDef artifact fill:#412e19,stroke:#ffc060,color:#fff2dc
+    classDef remote fill:#422037,stroke:#ff83ac,color:#ffe9f2
+    class A account
+    class B,D process
+    class C artifact
+    class E remote
+```
+
+<details>
+<summary><strong>Reveal the evidence behind the link</strong></summary>
+
+The login and PowerShell launch share session `S` on `ws1`. PowerShell writes `stage.exe`. The file hash matches the program launched at 06:00, and the network record identifies the same process `Q`. This supports a sequence of activity. The logs alone cannot identify the person operating the account.
+
+[Check the record offsets and hashes](docs/CASE.md#verify-the-evidence)
+
+</details>
+
+<details>
+<summary><strong>Why are there three gaps?</strong></summary>
+
+A clock adjustment moves time back 47 seconds. Security record IDs jump from 102 to 119. A separate event records a log clear. The missing IDs deserve review because incomplete collection could also explain them.
+
+[Examine the timeline](docs/CASE.md#review-the-gaps)
+
+</details>
+
+The [interactive case walkthrough](docs/CASE.md) uses synthetic records. Expand the questions on GitHub or reproduce the investigation locally. Suppression counts rule matches, and one match can cite multiple records.
+
+## Run locally
+
+Use Windows x64, Python 3.12 and Node.js 22. Run these commands in PowerShell from the repository root. The initial setup downloads dependencies. For a disconnected workstation, prepare the [verified Python wheels](backend/README.md) and build the dashboard before going offline.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r backend/requirements-win312.lock
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+.\.venv\Scripts\python.exe -m sample_data.synthetic.preview
+```
+
+Open [the local dashboard](http://127.0.0.1:18129/#overview), enter the temporary token printed by the launcher, keep case `default` and select **Load case**. The read-only demo creates a disposable case. Stop it with Ctrl+C.
+
+<details>
+<summary><strong>Work with your own logs</strong></summary>
+
+Start the API in a dedicated case directory. Keep the token private. The following example creates a fresh directory on each run.
+
+```powershell
+$env:CYBERTRACE_HOME = Join-Path $env:LOCALAPPDATA ("CyberTrace\" + [guid]::NewGuid())
+$env:CYBERTRACE_TOKEN = [guid]::NewGuid().ToString()
+$env:CYBERTRACE_ACTOR = $env:USERNAME
+Write-Host "Case directory" $env:CYBERTRACE_HOME
+Write-Host "Local access token" $env:CYBERTRACE_TOKEN
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --no-access-log
+```
+
+In a second PowerShell window run `npm.cmd --prefix frontend run dev`. Open [the local workspace](http://127.0.0.1:5173/), enter the token and load the default case. To resume a previous investigation, set `CYBERTRACE_HOME` to the saved directory before starting the API.
+
+Keep the case open while adding logs. Sealing permanently closes ingestion. Preserve the returned checkpoint independently for [anchored verification](backend/README.md).
+
+</details>
+
+## How it works
+
+| Stage | Implementation |
 | --- | --- |
-| Backend API | Python 3.12, FastAPI, Uvicorn |
-| Event Analytics | DuckDB + Apache Parquet (Lean OCSF v1.9.0) |
-| Custody Ledger | SQLite (strictly append-only SHA-256 `audit_chain` + `source_files`) |
-| EVTX Parsing | `evtx` (`pyevtx-rs`) with exact binary span indexing |
-| Correlation Engine | Modular Sigma v2-to-DuckDB SQL (`backend/app/correlate.py`) |
-| Gap Detection | Deterministic runtime `GAP_EVENT` scanner (`backend/app/gaps.py`) |
-| Attack Graph | NetworkX `MultiDiGraph` (`backend/app/graph.py`) |
-| Report Exporter | JSON, Markdown & OWASP-safe RFC 4180 CSV (`backend/app/report.py`) |
-| Frontend UI | React 19, TypeScript, Tailwind CSS v4, Vite, `@xyflow/react` (React Flow), `lucide-react` |
+| [Ingest](backend/app/ingest.py) | FastAPI accepts JSON, JSONL, CSV, syslog, auditd and binary EVTX. Unknown text is marked as fallback. |
+| [Normalize](backend/app/normalize.py) | A lean OCSF 1.9.0 projection keeps 16 core fields plus metadata, source time and uncertainty. |
+| [Store](backend/app/events.py) | DuckDB scans Parquet partitions. Original files retain the exact bytes referenced by record offsets and hashes. |
+| [Investigate](rules/ps2.yml) | Four supported Sigma correlation types, scoped suppression, gap detection and NetworkX entity links. |
+| [Inspect](frontend/src/App.tsx) | React and TypeScript provide six views, including Log Explorer, Timeline & Gaps and 2D/3D attack graphs. |
+| [Verify](backend/app/custody.py) | SQLite holds source manifests and a hash-chained audit ledger. A separately protected checkpoint anchors trust. |
+| [Report](backend/app/report.py) | Deterministic JSON, Markdown and CSV exports link findings to their evidence. |
 
-## Local Startup (Two Commands)
+## Verification
 
-1. **Start Backend (FastAPI on `http://127.0.0.1:8000`):**
-   ```powershell
-   $env:CYBERTRACE_TOKEN = "local-dev-token"
-   .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
-   ```
-2. **Start Frontend (Vite on `http://127.0.0.1:5173`):**
-   ```powershell
-   cd frontend; npm run dev
-   ```
-3. Open `http://127.0.0.1:5173`, enter `local-dev-token` in the top-right `CYBERTRACE_TOKEN` field, and click **Load Case**.
+The [security review](tests/SECURITY_REVIEW.md) records **59 passing tests** and a separate comparison with the Windows event reader. All **2,773 EVTX records** matched across three files. This checks parsing and custody. It does not measure detection accuracy on labeled attacks.
 
-### API Endpoints
-- Phase 1 custody & evidence: `POST /ingest`, `POST /seal`, `GET /manifest`, `POST /verify`, `GET /events/{event_id}`, `GET /events/{event_id}/raw`
-- Phase 2 detection, graph & reports: `GET /cases/{case_id}/gaps`, `GET /cases/{case_id}/correlations`, `GET /cases/{case_id}/graph`, `GET /cases/{case_id}/report?format=json|md|csv`
-
-[Backend guide](backend/README.md) · [SQLite DDL](backend/schema.sql) · [REST contract](backend/API.md) · [Detection and gap logic](rules/analysis.md) · [Sigma YAML](rules/ps2.yml) · [Acceptance plan](tests/README.md) · [Fixture plan](sample_data/README.md) · [UI contract](frontend/README.md)
-
-## Target monorepo
-
-The tree describes the target build. Phase 1 uses flat modules under backend/app.
-
-```
-/backend       Python 3.12, FastAPI, DuckDB, Parquet, SQLite, evtx (pyevtx-rs)
-  schema.sql   API.md
-  app/
-    ingest/    sniff, json, csv, syslog, auditd, evtx, fallback
-    evidence/  storage, provenance, manifest, audit, verify
-    analysis/  mapping, clocks, sigma, gaps, graph, context
-    api/       contracts, routes, security
-    reports/   claims, summary, renderers
-/frontend      React, TypeScript, Tailwind, Vite
-  src/         api, timeline, evidence, graph, reports
-/rules         ps2.yml, analysis.md, mappings/, policy/
-/sample_data   synthetic/, expected/
-/tests         fixtures/, schema/, api/, detection/, security/, e2e/
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -rs
 ```
 
-Use one sealed bundle per case directory with a single local writer. Keep originals, Parquet, SQLite, manifests and exports outside the web root and repository. Build a local wheelhouse, pinned Windows tzdata, dependency cache, compiled UI, rule pack and optional recovery binary before going offline. Serve UI and API from loopback, same origin. No CDN, telemetry, hosted model or runtime downloads.
+The binary EVTX test needs a local fixture and skips without it. The [offline rehearsal](tests/offline_rehearsal.py) requires both the verified wheel cache and the pinned fixture.
 
-## Evidence lifecycle
-
-1. Record operator, acquisition UTC, source description, transfer method, original name, size, SHA-256 and parser/version. Stream to exclusive server UUID files, preserve unchanged originals, work on copies. Preserve duplicate submissions with distinct source IDs. Mark exact duplicates and select one analysis representative per identical file with identical source context. Never deduplicate by message alone.
-2. Preserve exact record bytes in original files. The DuckDB `raw_events` view indexes those bytes with offsets, lengths and hashes. Offsets start at zero, lengths count bytes, line or logical record ordinals start at one. Include terminating delimiters for line formats and CSV rows, including embedded newlines. For JSON arrays use original element spans excluding separators. Retain headers, BOMs and inter-record whitespace in the original. Hash bytes before decoding. Map one raw record to one normalized row, preserving malformed text as unknown. Never store raw blobs or serialized source objects in metadata.
-3. For EVTX, validate file/chunk boundaries and record size, signature and trailing size. Pair the original binary span with the [evtx decoder](https://pypi.org/project/evtx/) by chunk, record identity and timestamp, checking uniqueness. XML/JSON output is a projection. Quarantine ambiguous or unreadable spans with diagnostics in source details. Optional [evtx_dump recovery](https://github.com/omerbenamram/evtx) uses a pinned executable after checking local help for `--recover-records`, fixed argv on a read-only copy, no shell, bounded output/time. Admit only traceable new spans with `recovered=1`. Exclude recovered rows from continuity tests and default counts. Report unsupported recovery explicitly.
-4. Seal a manifest of version, bundle UUID and all source rows sorted by source UUID, including acquisition details, parsing options, counts and warnings. Use RFC 8785 canonical JSON UTF-8 throughout hashing, safe integers only, no duplicate keys. Bundle SHA-256 covers this manifest without its digest. Record a separate digest of sorted raw descriptors and normalized rows in the seal audit entry. Retain the manifest and trusted checkpoint separately on operator-controlled read-only media.
-5. Use `BEGIN IMMEDIATE` for each mutation plus custody entry. Enable foreign keys and recursive triggers on **each** connection. Hash the canonical object of seq, utc_ms, actor, action, parsed details and prev_hash, starting with 64 zeroes. Explicit contiguous sequence, lowercase hex SHA-256. Log acquisition, handoffs, recovery, seal, calibration, analysis, verification and export with relevant object digests. Record run config and sorted result digests including references. Store latest sequence and head hash independently after each checkpoint. SQLite link triggers cannot compute SHA-256 or prevent privileged database replacement. Without a trusted external head, report only internal consistency.
-6. Pin schema, parser, timezone database, mapping, rules, suppression policy, coverage and calibration versions/digests in each immutable run config. Sort sets before hashing. Stable event IDs derive from bundle namespace, source UUID and span. Derive match keys from rule, group and sorted witnesses. Compare semantic results excluding run IDs and execution timestamps on replay. Never change base timestamps to calibrate.
-
-The custody plan follows the evidence handling scope of [ISO/IEC 27037](https://www.iso.org/standard/44381.html). It does not certify collection procedures or establish authenticity before acquisition.
-
-## Lean storage projection
-
-Pin [OCSF v1.9.0](https://github.com/ocsf/ocsf-schema/tree/v1.9.0) locally. This is an indexed projection, with 16 scalar columns plus metadata. It does not claim full OCSF interchange validation. `event_id` is internal. Preserve Windows EventID, provider, channel, EventRecordID, audit serial, boot ID and source-specific fields in metadata.
-
-| Domain | Category / class | Typical input | Additional metadata |
-|---|---|---|---|
-| Login | 3 / 3002 Authentication | Security 4624/4625, sshd | target_user, session, src_ip |
-| File | 1 / 1001 File Activity | Sysmon 11, audit PATH | path, operation, process GUID |
-| Running programs | 1 / 1007 Process Activity | Sysmon 1, Security 4688, EXECVE | process_basename, PID, start, signer |
-| Network | 4 / 4001 Network Activity | Sysmon 3, structured flows | endpoints, transport, direction |
-
-Use class-specific activities, login and launch = 1, unknown = 0. Status 0 unknown, 1 success, 2 failure, 99 other. Type = 100 × class + activity. Unmapped records use local zeros with original semantics in metadata. `file_hash_sha256` describes the observed artifact, never the evidence record. Preserve or derive Community ID v1 only from a sufficient tuple with pinned seed. Null means unknown. Group related audit records by host, boot, timestamp and serial, citing each contributing span.
-
-## Four build phases
-
-| Hours | Git branch | Exit gate |
-|---|---|---|
-| 00–07 | `feat/backend-core` | Offline bootstrap, DDL, safe ingest, all four projections, timestamps, manifest, custody and verification on one bundle |
-| 07–14 | `feat/correlation-gaps` | Immutable runs, alignment, four Sigma operators, suppression, graph, gap witnesses and citation rejection |
-| 14–19 | `feat/frontend-ui` | Linked timeline, raw drill-down, verification, deterministic reports and safe downloads |
-| 19–24 | `feat/security-tests` | Negative tests, tamper replay, disconnected clean start, freeze demo pack and rehearse |
-
-Branch from the last accepted integration commit. Merge after each gate. Keep the optional summarizer disabled for the baseline demo. Security controls start with their owning phase.
+**Project guides** · [API and filters](backend/API.md) · [Detection rules](rules/analysis.md) · [Synthetic data](sample_data/README.md) · [Round 3 demonstration](tests/ROUND3.md) · [Testing](tests/README.md)

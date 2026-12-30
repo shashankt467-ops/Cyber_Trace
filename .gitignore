@@ -7,3 +7,43 @@ __pycache__/
 sample_data/synthetic/case/
 *.sqlite*
 *.parquet
+
+# Local settings, access credentials and developer caches
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.local
+node_modules/
+dist/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.DS_Store
+Thumbs.db
+
+# Private investigations and machine-generated exports
+/data/
+/evidence/
+/cases/
+/exports/
+/reports/
+*.evtx
+*.etl
+*.pcap
+*.pcapng
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.checkpoint
+**/checkpoint.json
+**/manifest.json
+
+# Presentation copies contain team contact details
+/CyberTrace-SECURATHON-26.pptx
+/CyberTrace-SECURATHON-26.pdf

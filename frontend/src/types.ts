@@ -120,6 +120,19 @@ export interface AuditHead {
   entry_hash: string
 }
 
+export interface OpenCustody {
+  total_raw_events: number
+  source_file_count: number
+  audit_chain_head: AuditHead
+  sealed: boolean
+  integrity_ok: boolean
+}
+
+export interface ImportReceipt {
+  files: Array<{ source_file_id: string; records: number; sha256: string; parser: string; warnings: string[] }>
+  checkpoint: AuditHead
+}
+
 export interface ManifestResponse {
   bundle_id?: string
   bundle_sha256: string
@@ -157,4 +170,25 @@ export interface VerifyResponse {
 
 export type ReportFormat = 'json' | 'md' | 'csv'
 
-export type NavTab = 'overview' | 'graph' | 'timeline' | 'correlations' | 'report'
+export type NavTab = 'overview' | 'explorer' | 'graph' | 'timeline' | 'correlations' | 'report'
+
+export interface LogRow extends Omit<EvidenceRef, 'role'> {
+  time: number | null
+  class_uid: number
+  code: string | null
+  host: string | null
+  account: string | null
+  activity: string | null
+  parser: string
+  observed: string | null
+  prior_count: number | null
+}
+
+export interface LogResults {
+  case_id: string
+  total: number
+  review_count: number
+  min_history: number
+  rows: LogRow[]
+  histogram: { start: number | null; end: number | null; counts: number[]; timed: number }
+}

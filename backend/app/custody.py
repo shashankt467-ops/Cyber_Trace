@@ -13,6 +13,7 @@ import rfc8785
 from fastapi import HTTPException
 
 from . import events
+from .boundary import unique_keys
 
 SCHEMA = Path(__file__).resolve().parents[1] / "schema.sql"
 ZERO = "0" * 64
@@ -20,6 +21,17 @@ ZERO = "0" * 64
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def custody_object(data):
+    # A receipt must have exactly one interpretation across readers.
+    try:
+        parsed = json.loads(data, object_pairs_hook=unique_keys)
+        if not isinstance(parsed, dict):
+            raise ValueError("invalid custody object")
+        return parsed
+    except RecursionError:
+        raise ValueError("invalid custody object") from None
 
 
 def digest(obj):
@@ -53,8 +65,9 @@ def case_part(case_root, source_id, kind):
 
 
 class Case:
-    def __init__(self, root):
+    def __init__(self, root, trusted_checkpoint=None):
         self.root = Path(root).resolve()
+        self.trusted_checkpoint = Path(trusted_checkpoint) if trusted_checkpoint else None
         self.directory = self.root / "evidence"
         self.path = self.root / "case.sqlite3"
         self.root.mkdir(parents=True, exist_ok=True)
@@ -65,6 +78,7 @@ class Case:
             reference.executescript(script)
             self.expected_schema = schema_digest(reference)
         with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
             if not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
                 db.executescript(script)
             elif db.execute("PRAGMA user_version").fetchone()[0] == 1:
@@ -80,16 +94,60 @@ class Case:
     def evidence(self, source_id):
         return self.part(source_id, "evidence")
 
+    def checkpoint_status(self, db):
+        if self.trusted_checkpoint is None:
+            return "MISSING"
+        try:
+            with self.trusted_checkpoint.open("rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                return "MISMATCH"
+            expected = custody_object(raw.decode("utf-8-sig"))
+            if (set(expected) != {"seq", "entry_hash"} or type(expected["seq"]) is not int
+                    or expected["seq"] < 1 or not isinstance(expected["entry_hash"], str)):
+                return "MISMATCH"
+            known = db.execute("SELECT entry_hash FROM audit_chain WHERE seq=?", (expected["seq"],)).fetchone()
+            if not known or expected["entry_hash"] != known[0]:
+                return "MISMATCH"
+            return "MATCH" if expected == head(db) else "PREFIX_ONLY"
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return "MISMATCH"
+
     def verified_sources(self, db):
+        if self.checkpoint_status(db) == "MISMATCH":
+            raise HTTPException(409, "INTEGRITY_FAILURE")
         errors, files, parts = ledger(self, db, sealed(db))
         ensure_integrity(errors)
         verify_parts(self, files, parts, errors)
         ensure_integrity(errors)
+        # The partition hashes alone cannot prove the originals still match.
+        for source in files:
+            path = self.evidence(source["source_file_id"])
+            if not path.is_file() or path.stat().st_size != source["byte_size"] or (
+                    events.file_hash(path) != source["sha256"]):
+                raise HTTPException(409, "INTEGRITY_FAILURE")
         return [f["source_file_id"] for f in files]
 
     @contextmanager
     def analytics(self, db, *, materialize=False):
         with events.session(self, self.verified_sources(db), materialize=materialize) as analytics:
+            # Keep duplicate uploads in custody and Explorer. Only the earliest
+            # identical capture under the same parsing context counts in rules.
+            seen, entries = set(), []
+            for row in db.execute("""SELECT source_file_id,sha256,parser,parser_version,details
+                                     FROM source_files ORDER BY rowid"""):
+                details = custody_object(row["details"])
+                key = (row["sha256"], row["parser"], row["parser_version"],
+                       details.get("source_tz"), details.get("host_hint"))
+                entries.append((row["source_file_id"], row["sha256"], key not in seen))
+                seen.add(key)
+            analytics.execute("CREATE TEMP TABLE source_context(source_file_id VARCHAR, digest VARCHAR, original BOOLEAN)")
+            if entries:
+                analytics.execute("INSERT INTO source_context SELECT unnest(?),unnest(?),unnest(?)",
+                                  [list(column) for column in zip(*entries)])
+            analytics.execute("""CREATE TEMP VIEW detection_events AS SELECT n.*
+                FROM normalized_events n SEMI JOIN source_context s
+                ON n.source_file_id=s.source_file_id AND s.original""")
             yield analytics
 
     @contextmanager
@@ -106,10 +164,12 @@ class Case:
 
     @contextmanager
     def transaction(self, write=False):
-        if reparse(self.path):
+        if (reparse(self.root) or self.root.resolve() != self.root
+                or reparse(self.path) or not self.path.is_file()):
             raise ValueError("unsafe database path")
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA recursive_triggers=ON")
             with db:
@@ -135,13 +195,13 @@ def append(db, actor, action, details):
 
 def sealed(db):
     row = db.execute("SELECT details FROM audit_chain WHERE action=?", ("seal",)).fetchone()
-    return json.loads(row[0]) if row else None
+    return custody_object(row[0]) if row else None
 
 
 def sources(db):
     rows = []
     for row in db.execute("SELECT * FROM source_files ORDER BY source_file_id"):
-        rows.append({**row, "details": json.loads(row["details"])})
+        rows.append({**row, "details": custody_object(row["details"])})
     return rows
 
 
@@ -183,7 +243,7 @@ def ledger(case, db, seal, *, legacy=False):
     for seq, row in enumerate(db.execute("SELECT * FROM audit_chain ORDER BY seq"), 1):
         entry = dict(row)
         claimed = entry.pop("entry_hash")
-        details = entry["details"] = json.loads(entry["details"])
+        details = entry["details"] = custody_object(entry["details"])
         if (entry["seq"] != seq or entry["prev_hash"] != prev or digest(entry) != claimed
                 or rfc8785.dumps(details).decode() != row["details"]):
             return errors + ["audit_chain"], [], {}
@@ -197,10 +257,15 @@ def ledger(case, db, seal, *, legacy=False):
                 parts[sid] = details["parquet_sha256"]
         elif entry["action"] == "seal":
             seals += 1
+        elif entry["action"] == "verify":
+            if not seals or details.get("status") not in ("PASS", "UNANCHORED"):
+                errors.append("verify_order")
         elif entry["action"] == "storage_upgrade":
             if parts or legacy:
                 errors.append("storage_upgrade")
             parts = details["parquet_sha256"]
+        else:
+            errors.append("unknown_action")
     files = sources(db)
     if set(receipts) != {f["source_file_id"] for f in files} or seals != int(seal is not None):
         errors.append("custody")

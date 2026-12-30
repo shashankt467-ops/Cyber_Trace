@@ -50,7 +50,7 @@ correlation:
         - host
         - principal
     timespan: 10m
-level: medium
+level: high
 ---
 title: Repeated Failed Logins for One Account
 name: failed_burst
@@ -66,3 +66,26 @@ correlation:
     condition:
         gte: 5
 level: medium
+---
+title: Multiple Accounts Targeted by One Login Source
+name: account_spray
+status: test
+correlation:
+    type: value_count
+    rules: [login_fail]
+    group-by: [host, src_ip]
+    timespan: 10m
+    condition:
+        field: target_user
+        gte: 5
+level: high
+---
+title: Successful Login After a Failure Burst
+name: burst_then_success
+status: test
+correlation:
+    type: temporal_ordered
+    rules: [failed_burst, login_ok]
+    group-by: [host, target_user]
+    timespan: 10m
+level: high

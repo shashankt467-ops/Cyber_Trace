@@ -2,7 +2,11 @@ import type {
   CorrelationsResponse,
   GapsResponse,
   GraphResponse,
+  ImportReceipt,
+  LogResults,
+  LogRow,
   ManifestResponse,
+  OpenCustody,
   ReportFormat,
   VerifyResponse,
 } from './types'
@@ -60,15 +64,19 @@ async function request<T>(path: string, token: string, init?: RequestInit): Prom
   return (await res.json()) as T
 }
 
-export async function fetchManifest(token: string): Promise<ManifestResponse | null> {
-  try {
-    return await request<ManifestResponse>('/manifest', token)
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 409 && err.code === 'NOT_SEALED') {
-      return null
-    }
-    throw err
+export async function fetchDashboard(caseId: string, token: string, includeSuppressed: boolean) {
+  const data = await request<{
+    manifest: ManifestResponse | null
+    open_custody: OpenCustody | null
+    gaps: GapsResponse
+    correlations: CorrelationsResponse
+    graph: GraphResponse
+  }>(`/cases/${encodeURIComponent(caseId)}/dashboard?include_suppressed=${includeSuppressed}`,
+     token, { cache: 'no-store', redirect: 'error' })
+  if (data.manifest ? data.open_custody !== null : !data.open_custody?.integrity_ok || data.open_custody.sealed) {
+    throw new IntegrityError()
   }
+  return data
 }
 
 export async function verifyCase(token: string, bundleSha256?: string): Promise<VerifyResponse> {
@@ -79,16 +87,12 @@ export async function verifyCase(token: string, bundleSha256?: string): Promise<
   })
 }
 
-export async function fetchGaps(
-  caseId: string,
-  token: string,
-  filters?: { kind?: string; host?: string },
-): Promise<GapsResponse> {
-  const params = new URLSearchParams()
-  if (filters?.kind) params.set('kind', filters.kind)
-  if (filters?.host) params.set('host', filters.host)
-  const qs = params.toString()
-  return request<GapsResponse>(`/cases/${encodeURIComponent(caseId)}/gaps${qs ? `?${qs}` : ''}`, token)
+export function uploadEvidence(token: string, files: File[], origin: string) {
+  const body = new FormData()
+  for (const file of files) body.append('files[]', file)
+  body.append('origin', origin)
+  body.append('transfer_method', 'local browser upload')
+  return request<ImportReceipt>('/ingest', token, { method: 'POST', body, redirect: 'error' })
 }
 
 export async function fetchCorrelations(
@@ -109,23 +113,20 @@ export async function fetchCorrelations(
   )
 }
 
-export async function fetchGraph(
-  caseId: string,
-  token: string,
-  includeSuppressed = false,
-): Promise<GraphResponse> {
-  const qs = includeSuppressed ? '?include_suppressed=true' : ''
-  return request<GraphResponse>(`/cases/${encodeURIComponent(caseId)}/graph${qs}`, token)
+async function sha256Hex(bytes: ArrayBuffer) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
 }
 
 export async function downloadReport(
   caseId: string,
   token: string,
   format: ReportFormat,
-): Promise<{ filename: string; sha256: string; bytes: number }> {
+): Promise<void> {
   const res = await fetch(
     `${BASE_URL}/cases/${encodeURIComponent(caseId)}/report?format=${encodeURIComponent(format)}`,
     {
+      cache: 'no-store', redirect: 'error',
       headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     },
   )
@@ -145,7 +146,8 @@ export async function downloadReport(
   }
 
   const blob = await res.blob()
-  const sha256 = res.headers.get('X-Content-SHA256') || 'unavailable'
+  const expected = res.headers.get('X-Content-SHA256')
+  if (!expected || await sha256Hex(await blob.arrayBuffer()) !== expected) throw new IntegrityError('EXPORT_HASH_MISMATCH')
   const disposition = res.headers.get('Content-Disposition') || ''
   const match = disposition.match(/filename="([^"]+)"/)
   const filename = match ? match[1] : `${caseId}-report.${format}`
@@ -157,9 +159,40 @@ export async function downloadReport(
   document.body.appendChild(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
-  return { filename, sha256, bytes: blob.size }
+export function exploreLogs(caseId: string, token: string, filters: {
+  account?: string; behavior?: string
+  text: string; host: string; code: string; class_uid: number | null
+  from_ms: number | null; to_ms: number | null; review_only: boolean; offset: number; limit: number
+}, signal: AbortSignal) {
+  return request<LogResults>(`/cases/${encodeURIComponent(caseId)}/explore`, token, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(filters), signal, cache: 'no-store', redirect: 'error',
+  })
+}
+
+export async function inspectLog(row: LogRow, token: string, signal: AbortSignal) {
+  const path = `/events/${encodeURIComponent(row.event_id)}`
+  const options = { signal, cache: 'no-store', redirect: 'error' } as const
+  const event = await request<Record<string, unknown>>(path, token, options)
+  if (event.sha256 !== row.sha256 || event.source_file_id !== row.source_file_id ||
+      event.event_id !== row.event_id) throw new IntegrityError()
+  const response = await fetch(BASE_URL + path + '/raw', {
+    ...options, headers: { Authorization: `Bearer ${token}` },
+  })
+  if (response.status === 409) throw new IntegrityError()
+  if (!response.ok) throw new ApiError(response.status, 'RAW_RECORD_UNAVAILABLE')
+  if (response.headers.get('X-Content-SHA256') !== row.sha256) throw new IntegrityError()
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  const hash = await sha256Hex(bytes.buffer)
+  if (hash !== row.sha256 || bytes.length !== row.byte_length) throw new IntegrityError()
+  const binary = row.parser === 'evtx'
+  const preview = bytes.subarray(0, binary ? 512 : 8192)
+  const raw = binary ? Array.from(preview, b => b.toString(16).padStart(2, '0')).join(' ')
+    : new TextDecoder().decode(preview)
+  return { event, raw, binary, truncated: bytes.length > preview.length }
 }
 
 export function formatUtc(ms: number | null | undefined): string {

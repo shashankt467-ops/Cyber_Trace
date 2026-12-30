@@ -13,9 +13,17 @@ import csv
 import hashlib
 import io
 import json
+import re
 import unicodedata
 
 DANGEROUS_LEAD = ("=", "+", "-", "@", "\uff1d", "\uff0b", "\uff0d", "\uff20")
+
+
+def content_digest(findings, gaps, edges):
+    """Bind claim text and witnesses to the analysis before report assembly."""
+    contents = json.dumps([findings, gaps, edges], sort_keys=True, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(contents).digest()
 
 
 def sanitize_csv_cell(value):
@@ -98,12 +106,21 @@ def _render_json(payload):
     return body, "application/json; charset=utf-8", f"{payload['case_id']}-report.json"
 
 
+def _literal(value):
+    """Inline code with visible escapes for control, markup and table delimiters."""
+    text = "".join(f"\\u{ord(c):04x}" if c in "\x60|<>" or
+                   unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c
+                   for c in str(value))
+    text = re.sub("file:", lambda m: m[0][:-1] + "\\x3a", text, flags=re.I)
+    return "\x60" + text + "\x60"
+
+
 def _render_markdown(payload):
     c = payload["custody"]
     s = payload["summary"]
     head = c["audit_chain_head"]
     lines = [
-        f"# CyberTrace Investigation Report — `{payload['case_id']}`",
+        f"# CyberTrace Investigation Report — {_literal(payload['case_id'])}",
         "",
         "## Custody & Integrity Summary",
         "",
@@ -133,7 +150,7 @@ def _render_markdown(payload):
                 f"- **Finding ID:** `{f['finding_id']}`",
                 f"- **Claim Key:** `{f['claim_key']}`",
                 f"- **MITRE ATT&CK:** {mitre}",
-                f"- **Summary:** {f['summary']}",
+                f"- **Summary:** {_literal(f['summary'])}",
                 "- **Evidence Citations:**",
             ])
             for ref in f["evidence_refs"]:
@@ -146,11 +163,11 @@ def _render_markdown(payload):
     else:
         for g in payload["gaps"]:
             lines.extend([
-                f"### {g['kind']} — host=`{g.get('host') or 'unknown'}` channel=`{g.get('channel') or 'unknown'}`",
+                f"### {g['kind']} — host={_literal(g.get('host') or 'unknown')} channel={_literal(g.get('channel') or 'unknown')}",
                 "",
                 f"- **Gap ID:** `{g['gap_id']}`",
                 f"- **Confidence:** `{g['confidence']}`",
-                f"- **Explanation:** {g['explanation']}",
+                f"- **Explanation:** {_literal(g['explanation'])}",
                 "- **Evidence Citations:**",
             ])
             for ref in g["evidence_refs"]:
@@ -168,8 +185,8 @@ def _render_markdown(payload):
         ])
         for e in edges:
             lines.append(
-                f"| `{e['timestamp_utc'] or 'N/A'}` | `{e['source']}` | `{e['relation']}` | "
-                f"`{e['target']}` | `{e['event_id']}` | `{e['sha256']}` |"
+                f"| `{e['timestamp_utc'] or 'N/A'}` | {_literal(e['source'])} | `{e['relation']}` | "
+                f"{_literal(e['target'])} | `{e['event_id']}` | `{e['sha256']}` |"
             )
         lines.append("")
 
@@ -282,4 +299,5 @@ def export_report(payload, fmt="json"):
         body, media_type, filename = _render_csv(payload)
     else:
         raise ValueError(f"unsupported report format: {fmt}")
+    filename = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
     return body, media_type, filename, hashlib.sha256(body).hexdigest()

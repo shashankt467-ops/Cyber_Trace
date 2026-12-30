@@ -1,358 +1,249 @@
 import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  Clock,
-  EyeOff,
-  FileDown,
-  FileWarning,
-  GitBranch,
-  Link2,
-  ShieldAlert,
-  ShieldCheck,
+  Activity, ArrowRight, ArrowUpRight, AudioLines, CircleDashed, Database,
+  EyeOff, GitBranch, Link2, ShieldAlert, ShieldCheck, TriangleAlert, Upload, ChartNoAxesColumn, Logs, Search,
 } from 'lucide-react'
-import { shortHash } from '../api'
-import type {
-  CorrelationsResponse,
-  GapsResponse,
-  GraphResponse,
-  ManifestResponse,
-  NavTab,
-  VerifyResponse,
-} from '../types'
+import { exploreLogs, formatUtc, IntegrityError, shortHash } from '../api'
+import type { CorrelationsResponse, GapsResponse, GraphResponse, LogResults, ManifestResponse, NavTab, OpenCustody, VerifyResponse } from '../types'
+import CaseArtwork from './CaseArtwork'
+import { count, gapLabel, gapName, ruleName } from './Display'
+import { useEffect, useState, type PointerEvent } from 'react'
 
-interface OverviewViewProps {
+function tilt(event: PointerEvent<HTMLButtonElement>) {
+  if (event.pointerType !== 'mouse') return
+  const card = event.currentTarget
+  const box = card.getBoundingClientRect()
+  const x = (event.clientX - box.left) / box.width - .5
+  const y = (event.clientY - box.top) / box.height - .5
+  card.style.setProperty('--pitch', -y * 7 + 'deg')
+  card.style.setProperty('--yaw', x * 7 + 'deg')
+}
+
+interface Props {
+  preview: boolean
   caseId: string
+  token: string
+  onIntegrityError: (code: string) => void
+  raw?: number
+  openCustody: OpenCustody | null
+  onUpload: () => void
   connected: boolean
   manifest: ManifestResponse | null
   verifyResult: VerifyResponse | null
   gaps: GapsResponse | null
   correlations: CorrelationsResponse | null
   graph: GraphResponse | null
-  onNavigate: (tab: NavTab) => void
+  onNavigate: (tab: NavTab, filter?: string, suppressed?: boolean) => void
   onVerify: () => void
   verifying: boolean
+  busy: boolean
+}
+
+function EventVolume({ caseId, token, onIntegrityError, onNavigate }: Pick<Props, 'caseId' | 'token' | 'onIntegrityError' | 'onNavigate'>) {
+  const [result, setResult] = useState<LogResults>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    exploreLogs(caseId, token, {
+      text: '', host: '', code: '', class_uid: null, from_ms: null, to_ms: null,
+      review_only: false, offset: 0, limit: 1,
+    }, controller.signal).then(r => {
+      if (!controller.signal.aborted) setResult(r)
+    }).catch(err => {
+      if (controller.signal.aborted) return
+      if (err instanceof IntegrityError) onIntegrityError(err.code)
+      else setFailed(true)
+    })
+    return () => controller.abort()
+  }, [caseId, token, onIntegrityError])
+
+  const hist = result?.histogram
+  const peak = hist ? Math.max(1, ...hist.counts) : 1
+  const start = hist?.start ?? 0
+  const end = hist?.end ?? 0
+  const width = hist ? Math.floor((end - start) / hist.counts.length) + 1 : 0
+  const label = (time: number) => formatUtc(time).slice(5, 16)
+  return (
+    <button className="panel case-volume" onClick={() => onNavigate('explorer')} aria-label="Open event volume in Log Explorer">
+      <div className="panel-title">
+        <ChartNoAxesColumn size={18} /><h2>Event volume</h2>
+        {result && <span className="ml-auto">{count(result.review_count)} first seen</span>}
+        <ArrowUpRight size={15} />
+      </div>
+      {hist?.timed ? <>
+        <div className="volume-chart">
+          {hist.counts.map((n, i) => <span key={i} title={`${formatUtc(start + i * width)} · ${count(n)} events`}>
+            <i style={{ height: n ? Math.max(6, n / peak * 100) + '%' : 0 }} /></span>)}
+        </div>
+        <div className="volume-axis"><span>{label(start)}</span><span>UTC</span><span>{label(end)}</span></div>
+      </> : <p className="muted">{failed ? 'Chart unavailable' : !result ? 'Reading records…' : 'No timed events'}</p>}
+    </button>
+  )
+}
+
+// Decorative symbols only. Quantitative marks live in the two charts.
+function Motif({ kind }: { kind: string }) {
+  return (
+    <svg className="motif" aria-hidden="true" viewBox="0 0 120 100" fill="none" stroke="currentColor">
+      {kind === 'attack' && <g transform="translate(64 50)">
+        {[13, 26, 39].map(r => <circle key={r} r={r} opacity=".55" />)}
+        <circle r="46" strokeDasharray="1 5" strokeWidth="3" opacity=".55" />
+        <path d="M-43 0H43M0-43V43" opacity=".5" />
+        <path d="M0 0V-39A39 39 0 0 1 32-22Z" fill="currentColor" fillOpacity=".18" stroke="none" />
+        <path d="M0 0L35-24" strokeWidth="1.7" />
+        <g fill="currentColor"><circle cx="-17" cy="-10" r="2.2" /><circle cx="9" cy="21" r="2" /><circle cx="23" cy="-16" r="3" /></g>
+      </g>}
+      {kind === 'blind' && <>
+        <path d="M10 50h12l6-14 8 32 7-18h9m28 0h6l5-21 8 33 5-12h14" strokeWidth="2" strokeLinejoin="round" />
+        <path d="M52 14v72M80 14v72M52 50h28" strokeDasharray="4 4" opacity=".9" />
+        <path d="M52 14H80V86H52Z" stroke="none" fill="currentColor" fillOpacity=".09" />
+        <circle cx="52" cy="50" r="3" fill="currentColor" /><circle cx="80" cy="50" r="3" fill="currentColor" />
+      </>}
+      {kind === 'raw' && [0, 14, 28].map(y => (
+        <path key={y} transform={`translate(0 ${y})`} d="M18 35 64 13 110 35 64 57Z"
+          strokeWidth="1.6" fill="currentColor" fillOpacity=".09" />
+      ))}
+      {kind === 'noise' && Array.from({ length: 9 }, (_, i) =>
+        <path key={i} d={`M5 ${32+i*4} C40 ${-15+i*9}, 64 ${116-i*5}, 115 ${38+i*3}`} />)}
+    </svg>
+  )
+}
+
+function SignalBar({ raw, active, suppressed }: { raw?: number; active?: number; suppressed?: number }) {
+  // Findings can cite multiple raw records. Only findings share a denominator.
+  const total = active == null || suppressed == null ? undefined : active + suppressed
+  const rate = total && suppressed != null
+    ? (suppressed / total * 100).toLocaleString('en-US', { maximumFractionDigits: 2 }) : null
+  return (
+    <section className="panel signal">
+      <div className="panel-title">
+        <Activity size={18} /><h2>Signal to noise</h2>
+        <span className="ml-auto muted text-xs">{rate ? `${rate}% of findings suppressed` :
+          total === 0 ? 'No rule matches' : 'Awaiting case data'}</span>
+      </div>
+      <div className="signal-body">
+        <div className="raw-volume"><i className="dot raw" />Raw events <b>{count(raw)}</b></div>
+        <ArrowRight size={17} className="signal-arrow" />
+        <div className="min-w-0">
+          <div className="track" aria-hidden="true">
+            {!!suppressed && <span style={{ flex: suppressed }} />}
+            {!!active && <span className="active-segment" style={{ flex: active }} />}
+          </div>
+          <div className="signal-key">
+            <span><i className="dot noise" />Suppressed noise <b>{count(suppressed)}</b></span>
+            <span><i className="dot attack" />Active findings <b>{count(active)}</b></span>
+          </div>
+        </div>
+      </div>
+    </section>
+  )
 }
 
 export default function OverviewView({
-  caseId,
-  connected,
-  manifest,
-  verifyResult,
-  gaps,
-  correlations,
-  graph,
-  onNavigate,
-  onVerify,
-  verifying,
-}: OverviewViewProps) {
-  const totalRawEvents =
-    verifyResult?.records ??
-    manifest?.manifest.files.reduce((acc, f) => acc + (f.details?.records || 0), 0) ??
-    null
-  const activeCount = correlations?.summary.active_count ?? 0
-  const suppressedCount = correlations?.summary.suppressed_count ?? 0
-  const gapCount = gaps?.summary.total ?? 0
-  const benignRestarts = gaps?.diagnostics.benign_restarts ?? []
-
-  // Distinguish clearly between disconnected (awaiting token) and actual custody status.
-  const statusLabel = !connected
-    ? 'NOT CONNECTED'
-    : (verifyResult?.status ?? (manifest ? 'UNANCHORED' : 'UNSEALED'))
-  const integrityOk = verifyResult ? verifyResult.integrity_ok : manifest !== null
-  const head = verifyResult?.checked_through ?? manifest?.checkpoint
-
-  const bannerTheme = !connected
-    ? 'border-slate-700/80 border-l-[3px] border-l-cyan-500/80 bg-slate-900/70'
-    : statusLabel === 'PASS'
-      ? 'border-emerald-500/35 border-l-[3px] border-l-emerald-400 bg-emerald-950/25'
-      : statusLabel === 'FAIL'
-        ? 'border-red-500/50 border-l-[3px] border-l-red-400 bg-red-950/35'
-        : 'border-amber-500/35 border-l-[3px] border-l-amber-400 bg-amber-950/20'
-
-  const statusBadgeTheme = !connected
-    ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
-    : statusLabel === 'PASS'
-      ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/30'
-      : statusLabel === 'FAIL'
-        ? 'bg-red-500/25 text-red-300 ring-1 ring-red-500/40'
-        : 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/30'
+  raw, connected, manifest, openCustody, onUpload, verifyResult, gaps, correlations, graph, onNavigate, onVerify, verifying, busy,
+  caseId, token, onIntegrityError, preview,
+}: Props) {
+  const active = correlations?.summary.active_count
+  const suppressed = correlations?.summary.suppressed_count
+  const rules = Object.entries(correlations?.summary.by_rule_active ?? {}).sort((a, b) => b[1] - a[1])
+  const kinds = Object.entries(gaps?.summary.by_kind ?? {})
+  const restarts = gaps?.diagnostics.benign_restarts ?? []
+  const head = verifyResult?.checkpoint ?? verifyResult?.checked_through ?? manifest?.checkpoint ?? openCustody?.audit_chain_head
+  const jump = gaps?.gaps.find(g => g.kind === 'CLOCK_JUMP')
+  const files = manifest?.manifest.files
+  const cards = [
+    { kind: 'attack', label: 'Active findings', icon: ShieldAlert, value: active, to: 'correlations',
+      note: connected ? `${count(rules.length)} matching rule${rules.length === 1 ? '' : 's'}` : 'Correlation rule matches' },
+    { kind: 'blind', label: 'Blind spots', icon: TriangleAlert, value: gaps?.summary.total, to: 'timeline',
+      note: jump ? gapLabel(jump) : kinds.length ? gapName(kinds[0][0]) : 'No gaps detected' },
+    { kind: 'raw', label: 'Raw events', icon: Database, value: raw, to: 'explorer',
+      note: files ? `${count(files.length)} sealed source file${files.length === 1 ? '' : 's'}` :
+        openCustody ? `${count(openCustody.source_file_count)} source file${openCustody.source_file_count === 1 ? '' : 's'}` : 'Source records' },
+    { kind: 'noise', label: 'Suppressed noise', icon: EyeOff, value: suppressed, to: 'correlations',
+      note: 'Routine rule matches' },
+  ] as const
 
   return (
-    <div className="space-y-3.5">
-      {/* Compact Custody Verification Banner */}
-      <div className={`rounded-xl border px-4 py-3 ${bannerTheme}`}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            {!connected ? (
-              <Link2 className="h-5 w-5 shrink-0 text-cyan-400" />
-            ) : statusLabel === 'PASS' ? (
-              <ShieldCheck className="h-5 w-5 shrink-0 text-emerald-400" />
-            ) : statusLabel === 'FAIL' ? (
-              <ShieldAlert className="h-5 w-5 shrink-0 text-red-400" />
-            ) : (
-              <AlertTriangle className="h-5 w-5 shrink-0 text-amber-400" />
-            )}
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-slate-100">
-                  Chain of Custody &amp; Integrity Status
-                </h2>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-wider ${statusBadgeTheme}`}
-                >
-                  {statusLabel}
-                </span>
-                {connected && (
-                  <span className="rounded-full bg-slate-800/90 px-2 py-0.5 font-mono text-[10px] text-slate-300">
-                    integrity_ok={String(integrityOk)}
-                  </span>
-                )}
-              </div>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                {!connected
-                  ? 'Enter your session bearer token in the top bar and click Load Case to inspect sealed evidence.'
-                  : '100% offline deterministic verification across SQLite SHA-256 audit_chain, source files, and Apache Parquet.'}
-              </p>
-            </div>
+    <div className="overview">
+      <header className="case-hero">
+        <CaseArtwork />
+        <div className="case-intro">
+          <h1>Case overview</h1>
+          {graph ? <p>{count(graph.summary.node_count)} graph nodes <i /> {count(graph.summary.edge_count)} connections
+            <i /> {count(correlations?.rules_evaluated.length)} rules evaluated</p> :
+            <p>Load a case to inspect activity and trace evidence.</p>}
+          <div className="case-links">
+            <button className="btn primary" onClick={() => onNavigate('graph')}>
+              <GitBranch size={16} />Attack graph<ArrowUpRight size={15} />
+            </button>
+            <button className="btn" onClick={() => onNavigate('explorer')}><Search size={16} />Explore logs</button>
           </div>
-
-          <button
-            type="button"
-            onClick={onVerify}
-            disabled={!connected || verifying}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/60 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            {verifying ? 'Verifying…' : 'Run /verify'}
+        </div>
+      </header>
+      <div className="metrics">
+        {cards.map(({ kind, label, value, icon: Icon, note, to }) => (
+          <button key={kind} className={`metric ${kind}`} onPointerMove={tilt}
+            onClick={() => onNavigate(to, 'ALL', kind === 'noise')}>
+            <Motif kind={kind} />
+            <div className="metric-name"><span><Icon size={17} /></span>{label}<ArrowUpRight className="ml-auto" size={15} /></div>
+            <div className="metric-value">{count(value)}</div>
+            <div className="metric-note">{note}</div>
           </button>
-        </div>
-
-        <div className="mt-2.5 grid grid-cols-2 gap-3 border-t border-slate-800/80 pt-2.5 text-[11px] lg:grid-cols-4">
-          <div className="min-w-0">
-            <div className="text-[10px] uppercase tracking-wider text-slate-500">Case ID</div>
-            <div className="mt-0.5 truncate font-mono text-slate-200" title={caseId}>
-              {caseId}
-            </div>
-          </div>
-          <div className="min-w-0">
-            <div className="text-[10px] uppercase tracking-wider text-slate-500">Bundle SHA-256</div>
-            <div
-              className="mt-0.5 truncate font-mono text-slate-200"
-              title={manifest?.bundle_sha256 || (connected ? 'Unsealed' : 'Awaiting connection')}
-            >
-              {!connected
-                ? '—'
-                : manifest?.bundle_sha256
-                  ? shortHash(manifest.bundle_sha256, 10)
-                  : 'UNSEALED'}
-            </div>
-          </div>
-          <div className="min-w-0">
-            <div className="text-[10px] uppercase tracking-wider text-slate-500">
-              Audit Chain Head
-            </div>
-            <div
-              className="mt-0.5 truncate font-mono text-slate-200"
-              title={head?.entry_hash || ''}
-            >
-              {head ? `seq #${head.seq} · ${shortHash(head.entry_hash, 8)}` : '—'}
-            </div>
-          </div>
-          <div className="min-w-0">
-            <div className="text-[10px] uppercase tracking-wider text-slate-500">
-              Total Raw Events
-            </div>
-            <div className="mt-0.5 font-mono text-slate-200">
-              {totalRawEvents !== null ? totalRawEvents.toLocaleString() : '—'}
-            </div>
-          </div>
-        </div>
+        ))}
       </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <div className="rounded-xl border border-slate-800 border-l-[3px] border-l-cyan-500 bg-slate-900/75 px-4 py-3 transition hover:border-slate-700 hover:bg-slate-900">
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[10px] font-semibold uppercase tracking-wider">
-              Raw OCSF Events
-            </span>
-            <Activity className="h-3.5 w-3.5 text-cyan-400" />
-          </div>
-          <div className="mt-1 font-mono text-2xl font-semibold text-slate-100">
-            {totalRawEvents !== null ? totalRawEvents.toLocaleString() : '—'}
-          </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            {connected
-              ? `${manifest?.manifest.files.length ?? 0} sealed source file(s)`
-              : 'Not connected'}
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('correlations')}
-          className="rounded-xl border border-slate-800 border-l-[3px] border-l-rose-500 bg-slate-900/75 px-4 py-3 text-left transition hover:border-rose-500/40 hover:bg-slate-900"
-        >
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[10px] font-semibold uppercase tracking-wider">
-              Active Findings
-            </span>
-            <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
-          </div>
-          <div className="mt-1 font-mono text-2xl font-semibold text-rose-300">
-            {connected ? activeCount : '—'}
-          </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">Sigma v2 DuckDB correlations</div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('correlations')}
-          className="rounded-xl border border-slate-800 border-l-[3px] border-l-slate-500 bg-slate-900/75 px-4 py-3 text-left transition hover:border-slate-600 hover:bg-slate-900"
-        >
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[10px] font-semibold uppercase tracking-wider">
-              Suppressed Noise
-            </span>
-            <EyeOff className="h-3.5 w-3.5 text-slate-400" />
-          </div>
-          <div className="mt-1 font-mono text-2xl font-semibold text-slate-200">
-            {connected ? suppressedCount.toLocaleString() : '—'}
-          </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">Raw events preserved untouched</div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onNavigate('timeline')}
-          className="rounded-xl border border-slate-800 border-l-[3px] border-l-amber-500 bg-slate-900/75 px-4 py-3 text-left transition hover:border-amber-500/40 hover:bg-slate-900"
-        >
-          <div className="flex items-center justify-between text-slate-400">
-            <span className="text-[10px] font-semibold uppercase tracking-wider">
-              GAP_EVENT Blind Spots
-            </span>
-            <FileWarning className="h-3.5 w-3.5 text-amber-400" />
-          </div>
-          <div className="mt-1 font-mono text-2xl font-semibold text-amber-300">
-            {connected ? gapCount : '—'}
-          </div>
-          <div className="mt-0.5 text-[11px] text-slate-500">
-            {connected
-              ? `${benignRestarts.length} benign restart(s) suppressed`
-              : 'Clears, holes & clock jumps'}
-          </div>
-        </button>
+      <div className="case-charts">
+        <SignalBar raw={raw} active={active} suppressed={suppressed} />
+        {connected && <EventVolume {...{ caseId, token, onIntegrityError, onNavigate }} />}
       </div>
 
-      {/* Breakdown Cards */}
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-            Active Findings by Rule
-          </h3>
-          <div className="mt-2.5 space-y-1.5">
-            {correlations && Object.keys(correlations.summary.by_rule_active).length > 0 ? (
-              Object.entries(correlations.summary.by_rule_active).map(([rule, count]) => (
-                <div
-                  key={rule}
-                  className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-1.5 text-xs transition hover:border-slate-700"
-                >
-                  <code className="text-cyan-300">{rule}</code>
-                  <span className="rounded bg-rose-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-300">
-                    {count}
-                  </span>
-                </div>
-              ))
-            ) : (
-              <p className="py-2 text-xs text-slate-500">
-                {connected ? 'No active findings.' : 'Load a case to inspect rule matches.'}
-              </p>
-            )}
+      <div className="breakdowns">
+        <section className="panel">
+          <div className="panel-title">
+            <ShieldAlert size={17} className="attack" /><h2>Findings by rule</h2>
+            <button className="icon-button ml-auto" onClick={() => onNavigate('correlations')} aria-label="View correlations"><ArrowUpRight size={17} /></button>
           </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-            Detected Blind Spots (GAP_EVENT)
-          </h3>
-          <div className="mt-2.5 space-y-1.5">
-            {gaps && Object.keys(gaps.summary.by_kind).length > 0 ? (
-              Object.entries(gaps.summary.by_kind).map(([kind, count]) => (
-                <div
-                  key={kind}
-                  className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-1.5 text-xs transition hover:border-slate-700"
-                >
-                  <code className="text-amber-300">{kind}</code>
-                  <span className="rounded bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
-                    {count}
-                  </span>
-                </div>
-              ))
-            ) : (
-              <p className="py-2 text-xs text-slate-500">
-                {connected ? 'No gap events detected.' : 'Load a case to scan for blind spots.'}
-              </p>
-            )}
-            {benignRestarts.length > 0 && (
-              <div className="rounded-lg border border-slate-800 bg-slate-950/40 px-3 py-1.5 text-[11px] text-slate-400">
-                Suppressed {benignRestarts.length} benign Eventlog restart(s) (1100 → 4608 within
-                15m window, delta {Math.round(benignRestarts[0].restart_delta_ms / 1000)}s).
-              </div>
-            )}
+          <div className="panel-rows">
+            {rules.map(([id, n]) => (
+              <button key={id} className="breakdown-row" title={id} onClick={() => onNavigate('correlations', id, false)}>
+                <span>{ruleName(id)}</span><b className="attack">{count(n)}</b>
+              </button>
+            ))}
+            {!rules.length && <div className="waiting"><AudioLines />{connected ? 'No active findings' : 'Awaiting correlation results'}</div>}
           </div>
-        </div>
-      </div>
-
-      {/* Quick Actions */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <button
-          type="button"
-          onClick={() => onNavigate('graph')}
-          className="group flex items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/65 px-4 py-3 text-left transition hover:border-cyan-500/50 hover:bg-slate-900"
-        >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-400 transition group-hover:bg-cyan-500/20">
-            <GitBranch className="h-4 w-4" />
+        </section>
+        <section className="panel">
+          <div className="panel-title">
+            <TriangleAlert size={17} className="blind" /><h2>Blind spots by type</h2>
+            <button className="icon-button ml-auto" onClick={() => onNavigate('timeline')} aria-label="View timeline"><ArrowUpRight size={17} /></button>
           </div>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-slate-100">Open Attack Graph</div>
-            <div className="truncate text-[11px] text-slate-500">
-              {graph
-                ? `${graph.summary.node_count} nodes · ${graph.summary.edge_count} edges`
-                : 'Interactive React Flow'}
-            </div>
+          <div className="panel-rows">
+            {kinds.map(([kind, n]) => (
+              <button key={kind} className="breakdown-row" onClick={() => onNavigate('timeline', kind)}>
+                <span title={kind}>{kind === 'CLOCK_JUMP' && jump && n === 1 ? gapLabel(jump) : gapName(kind)}</span>
+                <b className="blind">{count(n)}</b>
+              </button>
+            ))}
+            {!kinds.length && <div className="waiting"><CircleDashed />{connected ? 'No blind spots detected' : 'Awaiting gap analysis'}</div>}
+            {!!restarts.length && <p className="restart">{count(restarts.length)} benign restart{restarts.length === 1 ? '' : 's'}
+              {restarts.length === 1 && ` · ${restarts[0].restart_delta_ms / 1000}s`}</p>}
           </div>
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('timeline')}
-          className="group flex items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/65 px-4 py-3 text-left transition hover:border-amber-500/50 hover:bg-slate-900"
-        >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-amber-400 transition group-hover:bg-amber-500/20">
-            <Clock className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-slate-100">Inspect Timeline &amp; Gaps</div>
-            <div className="truncate text-[11px] text-slate-500">
-              Clock-jump uncertainty &amp; clears
-            </div>
-          </div>
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('report')}
-          className="group flex items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/65 px-4 py-3 text-left transition hover:border-emerald-500/50 hover:bg-slate-900"
-        >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-400 transition group-hover:bg-emerald-500/20">
-            <FileDown className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-slate-100">Export Evidence Report</div>
-            <div className="truncate text-[11px] text-slate-500">
-              JSON · Markdown · OWASP-safe CSV
-            </div>
-          </div>
-        </button>
+        </section>
+        <section className="panel custody" data-verified={verifyResult?.status === 'PASS'}>
+          <div className="panel-title"><Link2 size={18} /><h2>Chain of custody</h2></div>
+          <dl>
+            <div><dt>Bundle SHA-256</dt><dd title={manifest?.bundle_sha256}>{openCustody ? 'Pending seal' : shortHash(manifest?.bundle_sha256, 9)}</dd></div>
+            <div><dt>Audit head</dt><dd title={head?.entry_hash}>{head ? `#${head.seq} · ${shortHash(head.entry_hash, 6)}` : '—'}</dd></div>
+            {openCustody ? <div><dt>Source files</dt><dd>{count(openCustody.source_file_count)}</dd></div> :
+              <div><dt>Checkpoint</dt><dd>{verifyResult?.checkpoint_status ?? '—'}</dd></div>}
+          </dl>
+          {preview && connected ? <button className="btn" onClick={() => onNavigate('report')}>
+            <Logs size={16} />View report<ArrowRight size={15} />
+          </button> : openCustody ? <button className="btn" onClick={onUpload} disabled={busy}>
+            <Upload size={16} />Upload evidence
+          </button> : <button className="btn" onClick={onVerify} disabled={!connected || busy}>
+            <ShieldCheck size={17} />{verifying ? 'Verifying…' : 'Verify custody'}
+          </button>}
+        </section>
       </div>
     </div>
   )

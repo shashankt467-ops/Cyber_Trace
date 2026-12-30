@@ -1,10 +1,12 @@
-"""Deterministic Sigma v2-to-DuckDB SQL correlation engine.
-
-Executes modular Sigma-style correlation rules directly via parameterized DuckDB SQL
-over `normalized_events` joined with `raw_events`. Zero LLM/AI, zero Python row-by-row
-scans of the full event table, and never mutates Parquet or SQLite storage.
-"""
+"""Deterministic PS2 correlations using DuckDB projections and rolling Python windows."""
+from collections import Counter, deque
+from ipaddress import ip_address
+from itertools import groupby
 from uuid import UUID, uuid5
+
+from . import context, triage
+from .profile import PROFILE, PROFILE_HASH
+from .restarts import RESTARTS, SERVICE_RESTART_WINDOW_MS
 
 FINDING_NAMESPACE = UUID("8b7d4e21-3c9f-4a62-9e55-1f0d2b8a4c73")
 
@@ -13,37 +15,29 @@ SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational
 # Modular Sigma v2-style correlation rule specifications.
 SIGMA_CORRELATION_RULES = [
     {
+        "id": "failed_logins_across_accounts",
+        "title": "Possible password spray across accounts",
+        "level": PROFILE["account_spray"]["level"], "mitre": ["T1110.003"],
+        "correlation": PROFILE["account_spray"],
+    },
+    {
         "id": "brute_force_then_success",
-        "title": "Brute Force Failed Logins Followed by Successful Login",
-        "level": "high",
+        "title": "Repeated failed logins",
+        "level": PROFILE["burst_then_success"]["level"],
         "mitre": ["T1110", "T1110.001"],
         "correlation": {
-            "type": "temporal_ordered",
-            "rules": ["login_fail", "login_ok"],
-            "group-by": ["host", "target_user"],
-            "timespan_ms": 5 * 60 * 1000,
-            "followup_ms": 10 * 60 * 1000,
-            "min_failures": 5,
+            **PROFILE["burst_then_success"],
+            "timespan_ms": PROFILE["failed_burst"]["timespan_ms"],
+            "followup_ms": PROFILE["burst_then_success"]["timespan_ms"],
+            "min_failures": PROFILE["failed_burst"]["condition"]["gte"],
         },
     },
     {
         "id": "suspicious_powershell_chain",
-        "title": "Login Followed by Script Interpreter Launch Chain",
-        "level": "high",
-        "mitre": ["T1059", "T1059.001"],
-        "correlation": {
-            "type": "temporal",
-            "rules": ["login_ok", "interpreter_start"],
-            "aliases": {
-                "principal": {
-                    "login_ok": "target_user",
-                    "interpreter_start": "actor_user",
-                }
-            },
-            "group-by": ["host", "principal"],
-            "timespan_ms": 10 * 60 * 1000,
-            "basenames": ["powershell.exe", "pwsh.exe", "bash"],
-        },
+        "title": "Login and script interpreter activity",
+        "level": PROFILE["login_shell"]["level"],
+        "mitre": ["T1059"],
+        "correlation": {**PROFILE["login_shell"], "basenames": triage.INTERPRETERS},
     },
     {
         "id": "process_file_modification",
@@ -78,7 +72,7 @@ SIGMA_CORRELATION_RULES = [
             "type": "temporal_ordered",
             "rules": ["service_stop_1100", "service_start_4608"],
             "group-by": ["host"],
-            "timespan_ms": 15 * 60 * 1000,
+            "timespan_ms": SERVICE_RESTART_WINDOW_MS,
         },
     },
 ]
@@ -89,7 +83,7 @@ SUPPRESSION_POLICY = {
     "routine_editor_file": {
         "policy_id": "POL-ROUTINE-EDITOR-FILE-001",
         "version": "1",
-        "reason": "Verified routine editor.exe file write inside notes/ on managed desk-* host.",
+        "reason": "Pinned demo files confirm routine editor.exe activity in notes/.",
         "process_basenames": ("editor.exe",),
         "path_prefix": "notes/",
         "host_prefix": "desk-",
@@ -98,7 +92,7 @@ SUPPRESSION_POLICY = {
     "routine_intranet_egress": {
         "policy_id": "POL-ROUTINE-NET-001",
         "version": "1",
-        "reason": "Verified routine editor.exe connection to internal RFC 5737 service 192.0.2.20:443.",
+        "reason": "Pinned demo files confirm routine editor.exe traffic to 192.0.2.20:443.",
         "process_basenames": ("editor.exe",),
         "internal_dst_ips": ("192.0.2.20",),
         "host_prefix": "desk-",
@@ -131,6 +125,8 @@ def _ref_from_tuple(event_id, source_file_id, byte_offset, byte_length, ordinal,
 
 def _make_finding(rule, disposition, first_seen_ms, last_seen_ms, claim_key, summary,
                   parameters, refs, suppression=None):
+    if not refs:
+        raise ValueError("missing evidence")
     witness_ids = sorted({r["event_id"] for r in refs})
     return {
         "finding_id": _finding_id(rule["id"], witness_ids),
@@ -143,134 +139,129 @@ def _make_finding(rule, disposition, first_seen_ms, last_seen_ms, claim_key, sum
         "last_seen_ms": last_seen_ms,
         "claim_key": claim_key,
         "summary": summary,
-        "parameters": parameters,
+        "parameters": {**parameters, "profile_sha256": PROFILE_HASH},
         "suppression": suppression,
         "evidence_refs": refs,
     }
 
 
-def _run_brute_force_then_success(db, rule):
+def _login_rows(db, spray=False):
+    # One sorted projection. Grouping and order expressions are fixed constants.
+    rows = db.execute("""
+        WITH logins AS (
+            SELECT host, time, status_id, metadata->>'target_user' AS target,
+                   coalesce(nullif(metadata->>'src_ip',''), nullif(metadata->>'IpAddress',''),
+                            nullif(metadata->>'SourceIp',''), nullif(metadata->>'addr','')) AS src,
+                   in_scope, uncertainty, event_id, source_file_id, byte_offset, byte_length, ordinal, locator_kind, sha256
+            FROM rule_inputs WHERE class_uid=3002 AND activity_id=1 AND IF(?,status_id=2,in_scope)
+        )
+        SELECT * FROM logins WHERE target IS NOT NULL AND (NOT ? OR src IS NOT NULL)
+        ORDER BY host, IF(?,src,target), time, status_id, event_id
+    """, [spray, spray, spray])
+    while batch := rows.fetchmany(2048):
+        for host, time, status, target, src, scoped, uncertainty, *locator in batch:
+            ref = _ref_from_tuple(*locator, "successful_login" if status == 1 else "failed_login")
+            yield host, time, status, target, src, scoped, ref, uncertainty
+
+
+def _run_password_spray(db, rule):
+    """Sigma value_count. Expiry removes a target only after its last witness."""
     cfg = rule["correlation"]
-    timespan_ms = cfg["timespan_ms"]
-    followup_ms = cfg["followup_ms"]
-    min_failures = cfg["min_failures"]
+    threshold = cfg["condition"]["gte"]
+    for (host, src), rows in groupby(_login_rows(db, spray=True), lambda r: (r[0], r[4])):
+        try:
+            address = ip_address(src)
+        except ValueError:
+            continue
+        if address.is_unspecified or address.is_loopback:
+            continue
+        window, counts = deque(), Counter()
+        for t, simultaneous in groupby(rows, lambda row: row[1]):
+            while window and window[0][1] < t - cfg["timespan_ms"]:
+                old = window.popleft()[3]
+                counts[old] -= 1
+                if not counts[old]:
+                    del counts[old]
+            below = len(counts) < threshold
+            for row in simultaneous:
+                window.append(row)
+                counts[row[3]] += 1
+            if below and len(counts) >= threshold and any(row[5] for row in window):
+                yield _make_finding(
+                    rule, "ACTIVE", window[0][1], t, "MULTI_ACCOUNT_FAILURES",
+                    f"Failed logins from {src} targeted {len(counts)} accounts on {host} within {cfg['timespan']}.",
+                    {"host": host, "src_ip": src, "distinct_accounts": len(counts),
+                     "fail_count": len(window)}, [row[6] for row in window])
 
-    rows = db.execute(
-        """WITH fails AS (
-               SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      json_extract_string(n.metadata, '$.target_user') AS target_user,
-                      json_extract_string(n.metadata, '$.src_ip') AS src_ip,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE n.class_uid = 3002 AND n.activity_id = 1 AND n.status_id = 2
-                 AND n.time IS NOT NULL
-                 AND json_extract_string(n.metadata, '$.target_user') IS NOT NULL
-           ),
-           bursts AS (
-               SELECT f1.host, f1.target_user,
-                      f1.event_id AS anchor_fail_id,
-                      f1.time AS burst_end_ms,
-                      MIN(f2.time) AS burst_start_ms,
-                      COUNT(DISTINCT f2.event_id) AS fail_count,
-                      LIST({
-                          'event_id': f2.event_id,
-                          'source_file_id': f2.source_file_id,
-                          'byte_offset': f2.byte_offset,
-                          'byte_length': f2.byte_length,
-                          'ordinal': f2.ordinal,
-                          'locator_kind': f2.locator_kind,
-                          'sha256': f2.sha256,
-                          'role': 'failed_login'
-                      } ORDER BY f2.time, f2.event_id) AS fail_refs
-               FROM fails f1
-               JOIN fails f2
-                 ON f1.host = f2.host
-                AND f1.target_user = f2.target_user
-                AND f2.time >= f1.time - ?
-                AND f2.time <= f1.time
-               GROUP BY f1.host, f1.target_user, f1.event_id, f1.time
-               HAVING COUNT(DISTINCT f2.event_id) >= ?
-           ),
-           successes AS (
-               SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      json_extract_string(n.metadata, '$.target_user') AS target_user,
-                      json_extract_string(n.metadata, '$.src_ip') AS src_ip,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE n.class_uid = 3002 AND n.activity_id = 1 AND n.status_id = 1
-                 AND n.time IS NOT NULL
-                 AND json_extract_string(n.metadata, '$.target_user') IS NOT NULL
-           )
-           SELECT b.host, b.target_user, b.burst_start_ms, b.burst_end_ms, b.fail_count, b.fail_refs,
-                  s.event_id, s.source_file_id, s.time, s.src_ip,
-                  s.byte_offset, s.byte_length, s.ordinal, s.locator_kind, s.sha256
-           FROM bursts b
-           LEFT JOIN LATERAL (
-               SELECT *
-               FROM successes s
-               WHERE s.host = b.host
-                 AND s.target_user = b.target_user
-                 AND s.time >= b.burst_end_ms
-                 AND s.time <= b.burst_end_ms + ?
-               ORDER BY s.time ASC, s.event_id ASC
-               LIMIT 1
-           ) s ON TRUE
-           QUALIFY ROW_NUMBER() OVER (
-               PARTITION BY b.host, b.target_user, s.event_id
-               ORDER BY b.fail_count DESC, b.burst_end_ms ASC
-           ) = 1
-           ORDER BY b.burst_start_ms, b.host, b.target_user""",
-        [timespan_ms, min_failures, followup_ms],
-    ).fetchall()
 
-    findings = []
-    for row in rows:
-        (host, target_user, burst_start, burst_end, fail_count, fail_refs,
-         s_id, s_sid, s_time, s_src_ip, s_off, s_len, s_ord, s_loc, s_sha) = row
-        refs = list(fail_refs)
-        if s_id is not None:
-            refs.append(_ref_from_tuple(s_id, s_sid, s_off, s_len, s_ord, s_loc, s_sha, "successful_login"))
-            summary = (
-                f"{fail_count} failed logins for {target_user} on {host} followed by "
-                f"successful login (src_ip={s_src_ip or 'unknown'})."
-            )
-            claim_key = "BRUTE_FORCE_THEN_SUCCESS"
-            last_seen = s_time
-        else:
-            summary = f"{fail_count} failed logins for {target_user} on {host} within 5 minutes."
-            claim_key = "BRUTE_FORCE_BURST"
-            last_seen = burst_end
-        findings.append(_make_finding(
-            rule, "ACTIVE", burst_start, last_seen, claim_key, summary,
-            {
-                "host": host,
-                "target_user": target_user,
-                "fail_count": fail_count,
-                "src_ip": s_src_ip,
-                "followed_by_success": s_id is not None,
-            },
-            refs,
-        ))
-    return findings
+def _run_brute_force_then_success(db, rule):
+    """Inclusive event_count followed by an optional strictly later success.
+
+    A deque avoids the quadratic join of every failure against its predecessors.
+    At equal timestamps successes are processed first, so ties cannot prove order.
+    """
+    cfg = rule["correlation"]
+    window_ms = cfg["timespan_ms"]
+    for (host, target), rows in groupby(_login_rows(db), lambda r: (r[0], r[3])):
+        window = deque()
+        pending = None
+
+        def finding(success=None):
+            start, end, failures, _ = pending
+            count = len(failures)
+            src = success[4] if success else None
+            refs = failures.copy()
+            if success:
+                refs.append(success[6])
+                summary = (f"{count} failed logins for {target} on {host} followed by "
+                           f"successful login (src_ip={src or 'unknown'}).")
+            else:
+                summary = f"{count} failed logins for {target} on {host} within {PROFILE['failed_burst']['timespan']}."
+            return _make_finding(
+                rule if success else {**rule, "level": PROFILE["failed_burst"]["level"]},
+                "ACTIVE", start, success[1] if success else end,
+                "BRUTE_FORCE_THEN_SUCCESS" if success else "BRUTE_FORCE_BURST", summary,
+                {"host": host, "target_user": target, "fail_count": count,
+                 "src_ip": src, "followed_by_success": success is not None}, refs)
+
+        for row in rows:
+            t = row[1]
+            if pending and t > pending[1] + cfg["followup_ms"]:
+                yield finding()
+                pending = None
+                window.clear()
+            if row[2] == 1:
+                if pending and t - row[7] > pending[3] and t + row[7] - pending[1] <= cfg["followup_ms"]:
+                    yield finding(row)
+                    pending = None
+                    window.clear()
+                continue
+            while window and window[0][1] < t - window_ms:
+                window.popleft()
+            if pending and len(window) < cfg["min_failures"]:
+                yield finding()
+                pending = None
+            window.append(row)
+            if not pending and len(window) >= cfg["min_failures"]:
+                pending = (window[0][1], t, [item[6] for item in window],
+                           max(item[1] + item[7] for item in window))
+        if pending:
+            yield finding()
 
 
 def _run_suspicious_powershell_chain(db, rule):
     cfg = rule["correlation"]
     timespan_ms = cfg["timespan_ms"]
     basenames = cfg["basenames"]
-    placeholders = ",".join("?" for _ in basenames)
 
     rows = db.execute(
-        f"""WITH logins AS (
+        """WITH logins AS (
                SELECT n.event_id, n.source_file_id, n.host, n.time,
                       json_extract_string(n.metadata, '$.target_user') AS principal,
-                      json_extract_string(n.metadata, '$.session') AS session_id,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE n.class_uid = 3002 AND n.activity_id = 1 AND n.status_id = 1
+                      json_extract_string(n.metadata, '$.session') AS session_id, n.boot, n.uncertainty,
+                      n.byte_offset, n.byte_length, n.ordinal, n.locator_kind, n.sha256
+               FROM rule_inputs n
+               WHERE n.in_scope AND n.class_uid = 3002 AND n.activity_id = 1 AND n.status_id = 1
                  AND n.time IS NOT NULL
                  AND json_extract_string(n.metadata, '$.target_user') IS NOT NULL
            ),
@@ -279,14 +270,13 @@ def _run_suspicious_powershell_chain(db, rule):
                       n.actor_user AS principal,
                       n.process_entity_id,
                       json_extract_string(n.metadata, '$.process_basename') AS process_basename,
-                      json_extract_string(n.metadata, '$.session') AS session_id,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE n.class_uid = 1007 AND n.activity_id = 1
+                      json_extract_string(n.metadata, '$.session') AS session_id, n.boot, n.uncertainty,
+                      n.byte_offset, n.byte_length, n.ordinal, n.locator_kind, n.sha256
+               FROM rule_inputs n
+               WHERE n.in_scope AND n.class_uid = 1007 AND n.activity_id = 1
                  AND n.time IS NOT NULL
                  AND n.actor_user IS NOT NULL
-                 AND json_extract_string(n.metadata, '$.process_basename') IN ({placeholders})
+                 AND json_extract_string(n.metadata, '$.process_basename') = ANY(?)
            )
            SELECT l.host, l.principal, l.time, p.time,
                   p.process_entity_id, p.process_basename,
@@ -296,10 +286,12 @@ def _run_suspicious_powershell_chain(db, rule):
            JOIN procs p
              ON l.host = p.host
             AND l.principal = p.principal
-            AND p.time >= l.time - ?
-            AND p.time <= l.time + ?
+            AND (l.session_id IS NULL OR p.session_id IS NULL OR l.session_id=p.session_id)
+            AND (l.boot IS NULL OR p.boot IS NULL OR l.boot=p.boot)
+            AND abs(p.time - l.time) + l.uncertainty + p.uncertainty <= ?
+           QUALIFY row_number() OVER (PARTITION BY p.event_id ORDER BY abs(l.time-p.time), l.event_id)=1
            ORDER BY p.time, l.host, l.principal, p.event_id""",
-        [*basenames, timespan_ms, timespan_ms],
+        [basenames, timespan_ms],
     ).fetchall()
 
     findings = []
@@ -313,10 +305,11 @@ def _run_suspicious_powershell_chain(db, rule):
         ]
         summary = (
             f"Successful login for {principal} on {host} correlated with "
-            f"{basename} launch (process_entity_id={proc_eid}) within 10 minutes."
+            f"{basename} launch (process_entity_id={proc_eid}) within {cfg['timespan']}."
         )
         findings.append(_make_finding(
-            rule, "ACTIVE", min(l_time, p_time), max(l_time, p_time),
+            {**rule, "mitre": ["T1059", "T1059.001"]} if basename in ("powershell.exe", "pwsh.exe") else rule,
+            "ACTIVE", min(l_time, p_time), max(l_time, p_time),
             "LOGIN_INTERPRETER_CHAIN", summary,
             {
                 "host": host,
@@ -337,30 +330,29 @@ def _run_process_file_modification(db, rule):
     rows = db.execute(
         """WITH procs AS (
                SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      n.actor_user, n.process_entity_id, n.file_hash_sha256,
+                      n.actor_user, n.process_entity_id, n.next_start, n.boot, n.uncertainty, n.file_hash_sha256,
                       json_extract_string(n.metadata, '$.process_basename') AS process_basename,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE n.class_uid = 1007 AND n.process_entity_id IS NOT NULL
+                      n.byte_offset, n.byte_length, n.ordinal, n.locator_kind, n.sha256
+               FROM rule_inputs n
+               WHERE n.in_scope AND n.class_uid = 1007 AND n.process_entity_id IS NOT NULL
            ),
            files AS (
                SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      n.process_entity_id, n.file_hash_sha256,
-                      json_extract_string(n.metadata, '$.path') AS path,
+                      n.process_entity_id, n.file_hash_sha256, n.boot, n.uncertainty,
+                      coalesce(nullif(n.metadata->>'path', ''), nullif(n.metadata->>'TargetFilename', '')) AS path,
                       json_extract_string(n.metadata, '$.operation') AS operation,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
+                      n.byte_offset, n.byte_length, n.ordinal, n.locator_kind, n.sha256
+               FROM rule_inputs n
                WHERE n.class_uid = 1001 AND n.process_entity_id IS NOT NULL
+                 AND n.activity_id NOT IN (2, 4)
+                 AND lower(coalesce(n.metadata->>'operation','')) NOT IN ('read','delete')
            ),
            staged_exec AS (
                SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      n.process_entity_id, n.file_hash_sha256,
+                      n.process_entity_id, n.file_hash_sha256, n.boot, n.uncertainty,
                       json_extract_string(n.metadata, '$.process_basename') AS process_basename,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
+                      n.byte_offset, n.byte_length, n.ordinal, n.locator_kind, n.sha256
+               FROM rule_inputs n
                WHERE n.class_uid = 1007 AND n.file_hash_sha256 IS NOT NULL
            )
            SELECT p.host, p.actor_user, p.process_entity_id, p.process_basename,
@@ -374,16 +366,19 @@ def _run_process_file_modification(db, rule):
              ON p.host = f.host
             AND p.process_entity_id = f.process_entity_id
             AND p.time IS NOT NULL AND f.time IS NOT NULL
-            AND f.time >= p.time
-            AND f.time <= p.time + ?
+            AND (p.next_start IS NULL OR f.time < p.next_start)
+            AND (p.boot IS NULL OR f.boot IS NULL OR p.boot=f.boot)
+            AND f.time - p.time > p.uncertainty + f.uncertainty
+            AND f.time - p.time + p.uncertainty + f.uncertainty <= ?
            LEFT JOIN LATERAL (
                SELECT *
                FROM staged_exec e
                WHERE e.host = f.host
                  AND f.file_hash_sha256 IS NOT NULL
                  AND e.file_hash_sha256 = f.file_hash_sha256
-                 AND e.time >= f.time
-                 AND e.time <= f.time + ?
+                 AND (e.boot IS NULL OR f.boot IS NULL OR e.boot=f.boot)
+                 AND e.time - f.time > e.uncertainty + f.uncertainty
+                 AND e.time - f.time + e.uncertainty + f.uncertainty <= ?
                ORDER BY e.time ASC, e.event_id ASC
                LIMIT 1
            ) e ON TRUE
@@ -460,22 +455,22 @@ def _run_process_outbound_network(db, rule):
     rows = db.execute(
         """WITH procs AS (
                SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      n.actor_user, n.process_entity_id,
+                      n.actor_user, n.process_entity_id, n.next_start, n.boot, n.uncertainty,
                       json_extract_string(n.metadata, '$.process_basename') AS process_basename,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE n.class_uid = 1007 AND n.process_entity_id IS NOT NULL
+                      n.byte_offset, n.byte_length, n.ordinal, n.locator_kind, n.sha256
+               FROM rule_inputs n
+               WHERE n.in_scope AND n.class_uid = 1007 AND n.process_entity_id IS NOT NULL
            ),
            flows AS (
                SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      n.process_entity_id,
-                      json_extract_string(n.metadata, '$.dst_ip') AS dst_ip,
-                      json_extract_string(n.metadata, '$.dst_port') AS dst_port,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
+                      n.process_entity_id, n.boot, n.uncertainty,
+                      coalesce(nullif(n.metadata->>'dst_ip', ''), nullif(n.metadata->>'DestinationIp', '')) AS dst_ip,
+                      coalesce(nullif(n.metadata->>'dst_port', ''), nullif(n.metadata->>'DestinationPort', '')) AS dst_port,
+                      n.byte_offset, n.byte_length, n.ordinal, n.locator_kind, n.sha256
+               FROM rule_inputs n
                WHERE n.class_uid = 4001 AND n.process_entity_id IS NOT NULL
+                 AND lower(coalesce(n.metadata->>'direction','')) NOT IN ('inbound','in','ingress')
+                 AND lower(coalesce(n.metadata->>'Initiated','')) NOT IN ('false','0')
            )
            SELECT p.host, p.actor_user, p.process_entity_id, p.process_basename,
                   f.dst_ip, f.dst_port, p.time, f.time,
@@ -486,8 +481,10 @@ def _run_process_outbound_network(db, rule):
              ON p.host = f.host
             AND p.process_entity_id = f.process_entity_id
             AND p.time IS NOT NULL AND f.time IS NOT NULL
-            AND f.time >= p.time
-            AND f.time <= p.time + ?
+            AND (p.next_start IS NULL OR f.time < p.next_start)
+            AND (p.boot IS NULL OR f.boot IS NULL OR p.boot=f.boot)
+            AND f.time - p.time > p.uncertainty + f.uncertainty
+            AND f.time - p.time + p.uncertainty + f.uncertainty <= ?
            ORDER BY f.time, p.host, p.process_entity_id, f.event_id""",
         [timespan_ms],
     ).fetchall()
@@ -500,7 +497,7 @@ def _run_process_outbound_network(db, rule):
 
         is_routine = (
             (proc_base or "").lower() in pol["process_basenames"]
-            and dst_ip in pol["internal_dst_ips"]
+            and dst_ip in pol["internal_dst_ips"] and dst_port == "443"
             and (host or "").startswith(pol["host_prefix"])
             and (proc_eid or "").startswith(pol["entity_prefix"])
         )
@@ -542,35 +539,13 @@ def _run_benign_service_restart(db, rule):
     pol = SUPPRESSION_POLICY["benign_service_restart"]
 
     rows = db.execute(
-        """WITH stops AS (
-               SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE json_extract_string(n.metadata, '$.EventID') = '1100'
-                 AND n.time IS NOT NULL
-           ),
-           starts AS (
-               SELECT n.event_id, n.source_file_id, n.host, n.time,
-                      r.byte_offset, r.byte_length, r.ordinal, r.locator_kind, r.sha256
-               FROM normalized_events n
-               JOIN raw_events r USING (event_id, source_file_id)
-               WHERE json_extract_string(n.metadata, '$.EventID') = '4608'
-                 AND n.time IS NOT NULL
-           )
+        RESTARTS + """
            SELECT s.host, s.time, st.time,
                   s.event_id, s.source_file_id, s.byte_offset, s.byte_length, s.ordinal, s.locator_kind, s.sha256,
                   st.event_id, st.source_file_id, st.byte_offset, st.byte_length, st.ordinal, st.locator_kind, st.sha256
-           FROM stops s
-           JOIN LATERAL (
-               SELECT *
-               FROM starts st
-               WHERE st.host = s.host
-                 AND st.time >= s.time
-                 AND st.time <= s.time + ?
-               ORDER BY st.time ASC, st.event_id ASC
-               LIMIT 1
-           ) st ON TRUE
+           FROM pairs p
+           JOIN rule_inputs s ON s.event_id=p.event_id
+           JOIN rule_inputs st ON st.event_id=p.start_id
            ORDER BY s.time, s.host, s.event_id""",
         [timespan_ms],
     ).fetchall()
@@ -602,6 +577,7 @@ def _run_benign_service_restart(db, rule):
 
 
 RULE_RUNNERS = {
+    "failed_logins_across_accounts": _run_password_spray,
     "brute_force_then_success": _run_brute_force_then_success,
     "suspicious_powershell_chain": _run_suspicious_powershell_chain,
     "process_file_modification": _run_process_file_modification,
@@ -610,7 +586,8 @@ RULE_RUNNERS = {
 }
 
 
-def run_correlations(db, *, include_suppressed=True, rule_id=None, disposition=None):
+def run_correlations(db, *, include_suppressed=True, rule_id=None, disposition=None,
+                     attack_type=None, account=None, host=None):
     """Execute Sigma v2-style correlation rules via parameterized DuckDB SQL.
 
     Returns structured findings where every claim includes exact `event_id` and
@@ -619,15 +596,25 @@ def run_correlations(db, *, include_suppressed=True, rule_id=None, disposition=N
     all_findings = []
     seen = set()
 
-    for rule in SIGMA_CORRELATION_RULES:
-        if rule_id is not None and rule["id"] != rule_id:
-            continue
+    selected = [
+        rule for rule in SIGMA_CORRELATION_RULES
+        if (rule_id is None or rule["id"] == rule_id)
+        and (attack_type is None or rule["id"] == triage.RULES[attack_type])
+        and (account is None or rule["id"] != "benign_service_restart")
+    ]
+    rule_ids = [rule["id"] for rule in selected]
+    if selected:
+        triage.prepare(db, rule_ids, account=account, host=host)
+    for rule in selected:
         runner = RULE_RUNNERS[rule["id"]]
         for finding in runner(db, rule):
             if finding["finding_id"] in seen:
                 continue
             seen.add(finding["finding_id"])
             all_findings.append(finding)
+
+    if all_findings:
+        context.apply(db, all_findings)
 
     # Deterministic ordering: ACTIVE first, then severity, then timestamp, rule, id.
     all_findings.sort(key=lambda f: (
@@ -653,7 +640,7 @@ def run_correlations(db, *, include_suppressed=True, rule_id=None, disposition=N
     if disposition is not None:
         filtered = [f for f in filtered if f["disposition"] == disposition]
 
-    return {
+    result = {
         "findings": filtered,
         "summary": {
             "total": len(all_findings),
@@ -663,8 +650,10 @@ def run_correlations(db, *, include_suppressed=True, rule_id=None, disposition=N
             "by_rule_active": dict(sorted(by_rule_active.items())),
             "by_rule_suppressed": dict(sorted(by_rule_suppressed.items())),
         },
-        "rules_evaluated": [
-            r["id"] for r in SIGMA_CORRELATION_RULES
-            if rule_id is None or r["id"] == rule_id
-        ],
+        "rules_evaluated": rule_ids,
     }
+    if attack_type is not None or account is not None or host is not None:
+        candidates = db.execute("SELECT count(*) FROM rule_inputs").fetchone()[0] if selected else 0
+        result["scope"] = dict(attack_type=attack_type, account=account, host=host,
+                               candidate_events=candidates)
+    return result

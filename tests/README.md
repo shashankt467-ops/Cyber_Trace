@@ -1,17 +1,52 @@
-# Acceptance gates
+[← CyberTrace](../README.md) · [Security review](SECURITY_REVIEW.md) · [Judge walkthrough](ROUND3.md)
 
-Planned tests for implementation. Run disconnected on Python 3.12 and the pinned Windows build.
+# Testing CyberTrace
 
-Include Security 4612 audit queue exhaustion and a provider-mismatch negative case in the gap suite.
+Run the commands from the repository root. The tests use temporary case directories. The standard suite does not need a live API or access to the workstation's event logs.
 
-| Gate | Required assertion |
-|---|---|
-| Schema | Fresh migration, 16 core fields + metadata, wrong source pair, out-of-bounds span, malformed JSON, dangling or cross-owner first_ref, digest mismatch and reasonless suppression fail. Valid cited finding and gap commit. |
-| Ingestion | All four domains, multiline CSV, BOM, JSON array byte spans, JSONL bad line, syslog, compound audit event, real EVTX and unknown text. Rehash every span. Missing recovery CLI produces warning. Invalid binary never becomes apparent text evidence. |
-| Time | DST fold, missing year, conflicting offset, 4616 and Kernel-General 1 duplicate jump, three anchors, tied and overlapping intervals, uncertainty across pages. No false ordered claim. |
-| Sigma | Parse and validate against pinned Sigma schemas. Alias mismatch, missing keys, reverse order, exact boundary and +1 ms, distinct-value expiry and duplicate files. Same bundle/config yields same witnesses after restart. |
-| Context | Approved admin match stays searchable with reason. Expired ticket and mismatched target remain visible. Graph spans four hours, rejects PID reuse and still traverses suppressed inputs. |
-| Gaps | Positive and benign case per detector, including 1100 with/without 4608, 4719 increasing coverage, serial repeats, filtered export, rotation, missing baseline, volume collapse, orphan and preexisting process. No invented witness. |
-| Custody | UPDATE, DELETE, REPLACE, wrong predecessor and skipped sequence fail. Modify file, BLOB, normalized field, result, report or audit tail separately on disposable copies. Verify detects each against independent checkpoints. Reject uncited or unrelated summary claims. |
-| Security | Test traversal, drive/UNC paths, alternate streams, junctions, encoded file URIs, SQL metacharacters, CRLF log forging, inert HTML and React text. Check CSV prefixes = + - @ tab CR LF NUL and ＝ ＋ － ＠ after whitespace, BOM, commas and quotes. Reparse CSV to assert column count and safe first characters. |
-| Demo | Start with networking unavailable, ingest sealed fixture set, inspect all domain witnesses, verify, export, restart and compare. No remote request or dependence on optional AI. |
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -rs
+```
+
+The binary EVTX test runs when `EVTX_FIXTURE` points to a file or `.venv/test-security.evtx` exists. The fixture, private evidence and local dependency caches are excluded from Git. Check the skip summary before comparing results with the [recorded run](SECURITY_REVIEW.md).
+
+| Area | Tests |
+| --- | --- |
+| Ingestion, storage and verification | [Core](test_core.py) · [Migration](test_migration.py) |
+| Attack sequences and gaps | [Detections](test_phase2_detection.py) · [Time, context and edge cases](test_depth.py) |
+| Report citations and graph links | [Graph and reports](test_phase2_graph_report.py) |
+| Search and dashboard consistency | [Explorer](test_explorer.py) · [API integration](test_backend_alignment.py) |
+| Authentication and CSV safety | [Round 3 controls](test_round3.py) |
+
+<details>
+<summary><strong>Reproduce the offline Windows installation</strong></summary>
+
+Follow the [cache preparation guide](../backend/README.md). The [rehearsal script](offline_rehearsal.py) verifies the pinned 2,261-record fixture, creates a temporary environment, checks wheel hashes, runs `pip check` and executes pytest.
+
+```powershell
+.\.venv\Scripts\python.exe -B tests/offline_rehearsal.py
+```
+
+</details>
+
+<details>
+<summary><strong>Benchmark 100,000 synthetic records</strong></summary>
+
+The [benchmark](benchmark_round3.py) exercises ingest, classification, login analysis, dashboard generation, sealing and verification after reopening. Timings depend on the machine.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m tests.benchmark_round3
+```
+
+</details>
+
+<details>
+<summary><strong>Compare with the native Windows reader</strong></summary>
+
+Run [Windows replay](windows_replay.py) only with permission to read the local System and Application channels. It exports up to 256 records per channel into a temporary directory and reads the known Security fixture at `.venv/test-security.evtx`. The script compares both readers, prints aggregate results and removes the temporary cases.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m tests.windows_replay
+```
+
+</details>

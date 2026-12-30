@@ -4,6 +4,17 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    rollupOptions: {
+      output: {
+        // Cache the math/geometry and WebGL renderer separately, on graph demand only.
+        manualChunks(id) {
+          if (id.endsWith('/three/build/three.core.js')) return 'three-core'
+          if (id.endsWith('/three/build/three.module.js')) return 'three-renderer'
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,

@@ -1,5 +1,11 @@
 # Deterministic analysis contract
 
+## Implemented scope
+
+The backend loads the seven documents in `ps2.yml` at startup. Three base selections feed four fixed correlation shapes. Tune interpreter basenames, count thresholds, severity and time windows within the limits in `backend/app/profile.py`. Unsupported changes fail validation. Findings record the profile SHA-256. Changing this local file requires a backend restart. The current implementation uses raw UTC for automatic matches and exposes clock calibration as a read-only comparison.
+
+The remaining sections describe design targets. General Sigma expressions, persisted calibration runs and review queues for all uncertain sequences are outside this implementation.
+
 ## Clock model
 
 Store parsed UTC milliseconds in `time` and untouched source timestamp in `raw_ts_string`. Keep explicit offset or IANA zone in `source_tz`, plus origin of the assumption, precision, uncertainty, candidate instants and flags in metadata. Prefer explicit offsets, then configured source zone. Flag `AMBIGUOUS` on missing zone/year, DST fold or skipped local time, inconsistent hints or parse failure. Preserve all candidates. Without a defensible instant leave time null, show in undated lane and exclude from timed rules. Never silently use workstation time.
@@ -12,7 +18,7 @@ For adjacent timeline nodes and every compared pair, badge `ORDER_UNCERTAIN` if 
 
 ## Sigma v2 profile
 
-Load [ps2.yml](ps2.yml) as five safe YAML documents, three named base rules and two correlations. Follow the [Sigma correlation specification](https://sigmahq.io/sigma-specification/specification/sigma-correlation-rules-specification.html). Custom logsource product `cybertrace` exposes core columns plus allowlisted metadata projections `target_user` and `process_basename`. Canonicalize account scope consistently, preserve domain and tenant, lowercase executable basenames. Do not conflate login initiator with target. Missing group fields skip with diagnostics.
+Load [ps2.yml](ps2.yml) as seven safe YAML documents, three named base rules and four correlations. Follow the [Sigma correlation specification](https://sigmahq.io/sigma-specification/specification/sigma-correlation-rules-specification.html). Custom logsource product `cybertrace` exposes core columns plus allowlisted metadata projections `target_user` and `process_basename`. Canonicalize account scope consistently, preserve domain and tenant, lowercase executable basenames. Do not conflate login initiator with target. Missing group fields skip with diagnostics.
 
 Reject duplicate keys/names, cycles, unknown aliases, unbounded YAML expansion and unsupported syntax. Resolve aliases per named rule before constructing tuple keys. Support equality selections with AND across fields and OR within lists, named selection conditions, fixed s/m/h/d windows and numeric eq/gt/gte/lt/lte comparisons. No eval. This is a bounded profile, not a general Sigma compiler.
 

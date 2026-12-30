@@ -2,20 +2,20 @@
 import json
 import os
 import re
-import secrets
 import sqlite3
-from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
 import duckdb
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
+from .boundary import RequestBoundary
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .custody import (Case, append, check, digest, ensure_integrity, head, now,
                       sealed, sha, sources)
-from . import correlate, events, gaps, graph, report
+from . import alignment, correlate, events, explorer, gaps, graph, report, triage
 from .ingest import records
 from .normalize import normalize
 
@@ -48,6 +48,8 @@ def stage(case, db, created, actor, source_id, upload, data, origin, method, zon
         nonlocal ambiguous
         for record in records(data, name):
             size = len(record.payload)
+            if size > 1048576:
+                raise HTTPException(413, "RECORD_LIMIT")
             eid = str(uuid5(namespace, f"{record.offset}:{size}"))
             if len(sample_ids) < 5:
                 sample_ids.append(eid)
@@ -82,29 +84,49 @@ def stage(case, db, created, actor, source_id, upload, data, origin, method, zon
 
 
 def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
-    case = Case(root)
+    actor = clean(actor).strip() or "local-operator"
+    case = Case(root, trusted_checkpoint)
 
-    def authorize(request: Request):
-        origin = request.headers.get("origin")
-        if origin and origin != str(request.base_url).rstrip("/"):
-            raise HTTPException(403, "INVALID_ORIGIN")
-        if not token or not secrets.compare_digest(request.headers.get("authorization", "").encode(),
-                                                   f"Bearer {token}".encode()):
-            raise HTTPException(401, "BEARER_REQUIRED")
-
-    api = FastAPI(title="CyberTrace", version="1.0", dependencies=[Depends(authorize)],
+    api = FastAPI(title="CyberTrace", version="1.0",
                   docs_url=None, redoc_url=None, openapi_url=None)
+    api.add_middleware(RequestBoundary, token=token, upload_limit=4 * LIMIT + 1024 * 1024)
     api.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
+
+    @api.exception_handler(RequestValidationError)
+    async def invalid_input(request, exc):
+        # Validation errors can contain the original body or operator credentials.
+        return JSONResponse({"error": {"code": "INVALID_INPUT"}}, status_code=422)
 
     @api.exception_handler(HTTPException)
     async def error(request, exc):
         return JSONResponse({"error": {"code": exc.detail}}, status_code=exc.status_code)
 
-    @api.post("/ingest", status_code=201)
+    @api.middleware("http")
+    async def private_evidence(request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    async def validate_upload(request: Request):
+        # Reuse FastAPI's parsed form. Only the evidence file field may repeat.
+        form = await request.form()
+        allowed = {"files[]", "origin", "transfer_method", "source_tz", "host_hint", "recover"}
+        if any(k not in allowed or (k != "files[]" and len(form.getlist(k)) != 1) for k in form):
+            raise HTTPException(422, "INVALID_FORM")
+
+    @api.post("/ingest", status_code=201, dependencies=[Depends(validate_upload)])
     def ingest(files: list[UploadFile] = File(alias="files[]"),
-               origin: str = Form(min_length=1), transfer_method: str = Form(min_length=1),
-               source_tz: str | None = Form(None), host_hint: str | None = Form(None),
+               origin: str = Form(min_length=1, max_length=512), transfer_method: str = Form(min_length=1, max_length=512),
+               source_tz: str | None = Form(None, max_length=128), host_hint: str | None = Form(None, max_length=256),
                recover: bool = Form(False)):
+        if len(files) > 128:
+            raise HTTPException(413, "FILE_COUNT_LIMIT")
+        origin, transfer_method = clean(origin).strip(), clean(transfer_method).strip()
+        if any(value and value != clean(value) for value in (source_tz, host_hint)):
+            raise HTTPException(422, "INVALID_INPUT")
+        if not origin or not transfer_method:
+            raise HTTPException(422, "INVALID_INPUT")
         if recover:
             raise HTTPException(422, "RECOVERY_UNAVAILABLE")
         results = []
@@ -130,15 +152,27 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                 checkpoint = head(db)
         except (ValueError, RecursionError, OverflowError):
             raise HTTPException(422, "INVALID_INPUT") from None
+        except (OSError, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
         return dict(files=results, fallback_used=any(r["fallback_used"] for r in results),
                     checkpoint=checkpoint)
 
     @api.post("/seal", status_code=201)
     def seal(request: Seal):
+        try:
+            return seal_transaction(request)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
+
+    def seal_transaction(request):
         with case.transaction(write=True) as db:
             if sealed(db):
                 raise HTTPException(409, "ALREADY_SEALED")
+            if case.checkpoint_status(db) == "MISMATCH":
+                raise HTTPException(409, "INTEGRITY_FAILURE")
             files = sources(db)
+            if not files:
+                raise HTTPException(409, "EMPTY_CASE")
             if sorted(map(str, request.source_file_ids)) != [f["source_file_id"] for f in files]:
                 raise HTTPException(409, "SOURCE_SET_MISMATCH")
             errors, hashes, _ = check(case, db)
@@ -151,11 +185,15 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
 
     @api.get("/manifest")
     def manifest():
-        with case.transaction() as db:
-            receipt = sealed(db)
-            if not receipt:
-                raise HTTPException(409, "NOT_SEALED")
-            return {**receipt, "checkpoint": head(db)}
+        try:
+            with case.transaction() as db:
+                receipt = sealed(db)
+                if not receipt:
+                    raise HTTPException(409, "NOT_SEALED")
+                case.verified_sources(db)
+                return {**receipt, "checkpoint": head(db)}
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
 
     def event_data(event_id):
         try:
@@ -200,16 +238,9 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                 current = head(db)
                 if request.bundle_sha256 and request.bundle_sha256 != receipt["bundle_sha256"]:
                     errors.append("bundle_sha256")
-                checkpoint_status = "MISSING"
-                if trusted_checkpoint:
-                    expected = json.loads(Path(trusted_checkpoint).read_text(encoding="utf-8-sig"))
-                    known = db.execute("SELECT entry_hash FROM audit_chain WHERE seq=?",
-                                       (expected["seq"],)).fetchone()
-                    if not known or expected["entry_hash"] != known[0]:
-                        errors.append("checkpoint")
-                        checkpoint_status = "MISMATCH"
-                    else:
-                        checkpoint_status = "MATCH" if expected == current else "PREFIX_ONLY"
+                checkpoint_status = case.checkpoint_status(db)
+                if checkpoint_status == "MISMATCH":
+                    errors.append("checkpoint")
                 status = "FAIL" if errors else "PASS" if checkpoint_status == "MATCH" else "UNANCHORED"
                 result = dict(status=status, integrity_ok=not errors, mismatches=errors,
                               checked_through=current, files=len(hashes), records=count,
@@ -227,9 +258,47 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
         receipt = sealed(db)
         if receipt:
             allowed.add(receipt["manifest"]["bundle_id"])
-        if cleaned not in allowed:
+        if cleaned != case_id or cleaned not in allowed:
             raise HTTPException(404, "UNKNOWN_CASE")
         return cleaned
+
+    @api.post("/cases/{case_id}/alignment")
+    def case_alignment(case_id: str, query: alignment.Alignment):
+        try:
+            with case.transaction() as db:
+                resolved = resolve_case(db, case_id)
+                with case.analytics(db) as analytics:
+                    return {"case_id": resolved, **alignment.compare(analytics, query)}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
+
+    @api.get("/cases/{case_id}/triage")
+    def case_triage(case_id: str, host: str | None = Query(None, min_length=1, max_length=256),
+                    account: str | None = Query(None, min_length=1, max_length=256),
+                    behavior: triage.Behavior | None = None,
+                    limit: int = Query(50, ge=1, le=200),
+                    offset: int = Query(0, ge=0, le=2147483647)):
+        try:
+            with case.transaction() as db:
+                resolved = resolve_case(db, case_id)
+                with case.analytics(db) as analytics:
+                    result = triage.overview(analytics, host=host, account=account,
+                                             behavior=behavior, limit=limit, offset=offset)
+                    return {"case_id": resolved, **result}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
+
+    @api.post("/cases/{case_id}/explore")
+    def explore(case_id: str, query: explorer.Search):
+        if query.from_ms is not None and query.to_ms is not None and query.from_ms >= query.to_ms:
+            raise HTTPException(422, "INVALID_TIME_RANGE")
+        try:
+            with case.transaction() as db:
+                resolved = resolve_case(db, case_id)
+                with case.analytics(db) as analytics:
+                    return {"case_id": resolved, **explorer.search(analytics, query)}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
 
     @api.get("/cases/{case_id}/gaps")
     def case_gaps(case_id: str, kind: str | None = None, host: str | None = None):
@@ -237,23 +306,61 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
             with case.transaction() as db, case.analytics(db, materialize=True) as analytics:
                 resolved = resolve_case(db, case_id)
                 result = gaps.detect_gaps(analytics, kind=kind, host=host)
+                events.validate_citations(analytics, result["gaps"])
                 return {"case_id": resolved, **result}
         except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
             raise HTTPException(409, "INTEGRITY_FAILURE") from None
 
     @api.get("/cases/{case_id}/correlations")
     def case_correlations(case_id: str, include_suppressed: bool = True,
-                          rule_id: str | None = None, disposition: str | None = None):
+                          rule_id: str | None = None, disposition: str | None = None,
+                          attack_type: triage.AttackType | None = None,
+                          account: str | None = Query(None, min_length=1, max_length=256),
+                          host: str | None = Query(None, min_length=1, max_length=256)):
         try:
-            with case.transaction() as db, case.analytics(db, materialize=True) as analytics:
+            with case.transaction() as db, case.analytics(db) as analytics:
                 resolved = resolve_case(db, case_id)
                 result = correlate.run_correlations(
                     analytics,
                     include_suppressed=include_suppressed,
                     rule_id=rule_id,
                     disposition=disposition,
+                    attack_type=attack_type, account=account, host=host,
                 )
+                events.validate_citations(analytics, result["findings"])
                 return {"case_id": resolved, **result}
+        except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
+            raise HTTPException(409, "INTEGRITY_FAILURE") from None
+
+    @api.get("/cases/{case_id}/dashboard")
+    def case_dashboard(case_id: str, include_suppressed: bool = False):
+        """Read one custody snapshot and run each case-wide detector once."""
+        try:
+            with case.transaction() as db, case.analytics(db, materialize=True) as analytics:
+                resolved = resolve_case(db, case_id)
+                receipt = sealed(db)
+                current_head = head(db)
+                manifest = {**receipt, "checkpoint": current_head} if receipt else None
+                custody = None
+                if not receipt:
+                    custody = {
+                        "sealed": False, "integrity_ok": True, "audit_chain_head": current_head,
+                        "total_raw_events": analytics.execute("SELECT count(*) FROM normalized_events").fetchone()[0],
+                        "source_file_count": db.execute("SELECT count(*) FROM source_files").fetchone()[0],
+                    }
+                gap_result = gaps.detect_gaps(analytics)
+                corr_result = correlate.run_correlations(analytics, include_suppressed=include_suppressed)
+                graph_result = graph.build_attack_graph(
+                    analytics, corr_result, gap_result, include_suppressed=False
+                )
+                events.validate_citations(analytics, corr_result["findings"] + gap_result["gaps"],
+                                          graph_result["edges"])
+                return {
+                    "manifest": manifest, "open_custody": custody,
+                    "gaps": {"case_id": resolved, **gap_result},
+                    "correlations": {"case_id": resolved, **corr_result},
+                    "graph": {"case_id": resolved, **graph_result},
+                }
         except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
             raise HTTPException(409, "INTEGRITY_FAILURE") from None
 
@@ -267,6 +374,7 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                 result = graph.build_attack_graph(
                     analytics, corr_result, gap_result, include_suppressed=include_suppressed
                 )
+                events.validate_citations(analytics, corr_result["findings"] + gap_result["gaps"], result["edges"])
                 return {"case_id": resolved, **result}
         except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):
             raise HTTPException(409, "INTEGRITY_FAILURE") from None
@@ -287,14 +395,24 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                 graph_result = graph.build_attack_graph(
                     analytics, corr_result, gap_result, include_suppressed=False
                 )
+                checkpoint_status = case.checkpoint_status(db)
+                if checkpoint_status == "MISMATCH":
+                    raise HTTPException(409, "INTEGRITY_FAILURE")
+                if receipt and checkpoint_status == "MATCH":
+                    errors, _, _ = check(case, db, receipt)
+                    ensure_integrity(errors)
                 custody = {
-                    "verification_status": "UNANCHORED" if receipt else "UNSEALED",
+                    "verification_status": ("UNSEALED" if not receipt else
+                                            "PASS" if checkpoint_status == "MATCH" else "UNANCHORED"),
                     "integrity_ok": True,
                     "sealed": receipt is not None,
                     "bundle_sha256": receipt["bundle_sha256"] if receipt else None,
                     "audit_chain_head": current_head,
                     "source_file_count": src_count,
                 }
+                locked = report.content_digest(
+                    [item for item in corr_result["findings"] if item["disposition"] == "ACTIVE"],
+                    gap_result["gaps"], graph_result["edges"])
                 payload = report.build_report_payload(
                     case_id=resolved,
                     custody=custody,
@@ -303,6 +421,11 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                     corr_result=corr_result,
                     graph_result=graph_result,
                 )
+                if locked != report.content_digest(payload["findings"], payload["gaps"],
+                                                   payload["attack_graph"]["edges"]):
+                    raise ValueError("report claims changed")
+                events.validate_citations(analytics, payload["findings"] + payload["gaps"],
+                                          payload["attack_graph"]["edges"])
                 body, media_type, filename, digest_hex = report.export_report(payload, format)
                 return Response(
                     body,
@@ -312,6 +435,7 @@ def create_app(root, token, actor="local-operator", trusted_checkpoint=None):
                         "X-Content-SHA256": digest_hex,
                         "X-Content-Type-Options": "nosniff",
                         "Cache-Control": "no-store",
+                        "Content-Security-Policy": "default-src 'none'; sandbox",
                     },
                 )
         except (OSError, ValueError, duckdb.Error, sqlite3.Error, KeyError, TypeError):

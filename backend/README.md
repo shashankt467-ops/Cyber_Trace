@@ -1,10 +1,10 @@
-# Phase 1 · Backend core
+# CyberTrace backend
 
-From the repository root on Windows with Python 3.12. On the prepared workstation the project environment, cached wheels and test fixture are under the ignored .venv directory. Copy the wheels separately for a disconnected machine. Populate the cache on a connected machine of the same platform with `python -m pip download --only-binary=:all: -r backend/requirements.lock -d .venv/wheels`.
+From the repository root on Windows with Python 3.12. On the prepared workstation the project environment, cached wheels and test fixture are under the ignored .venv directory. Copy the wheels separately for a disconnected machine. Populate the cache on a connected machine of the same platform with `python -m pip download --only-binary=:all: --require-hashes -r backend/requirements-win312.lock -d .venv/verified-wheels`.
 
 ~~~powershell
 python -m venv .venv
-.venv\Scripts\python -m pip install --no-index --find-links .venv/wheels -r backend/requirements.lock
+.venv\Scripts\python -m pip install --no-index --find-links .venv/verified-wheels --require-hashes --only-binary=:all: -r backend/requirements-win312.lock
 .venv\Scripts\python sample_data/synthetic/generate_case.py
 $env:CYBERTRACE_HOME = Join-Path $env:LOCALAPPDATA 'CyberTrace\case01'
 $env:CYBERTRACE_TOKEN = [guid]::NewGuid().ToString()
@@ -12,7 +12,7 @@ $env:CYBERTRACE_ACTOR = $env:USERNAME
 .venv\Scripts\python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ~~~
 
-Choose a fresh private directory for each case. Without a home override, the server uses .cybertrace under its working directory. All six routes require a Bearer token. Without CYBERTRACE_TOKEN access is denied. Use one local worker. Do not expose to the network.
+Choose a fresh private directory for each case. Without a home override, the server uses .cybertrace under its working directory. All 14 API routes require a Bearer token. Without CYBERTRACE_TOKEN access is denied. Use one local worker. Do not expose to the network.
 
 ## Case storage
 
@@ -51,4 +51,10 @@ POST /seal accepts a JSON object with source_file_ids containing every staged UU
 
 Preserve the seal response's checkpoint object (seq and entry_hash) independently on trusted storage. Configure CYBERTRACE_CHECKPOINT to that JSON file before server start for anchored checks. PASS requires a match to the current head. Successful verification appends a receipt. Preserve the returned new checkpoint independently for the next check. Without a trusted current head, intact evidence returns UNANCHORED. A divergent head or mismatched bytes return FAIL. The service never rewrites the trusted file.
 
-Phase 1 covers timestamp parsing and clock-change flags on individual records. Cross-stream order analysis and gap detection, including [Security 4612](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4612), remain in the Phase 2 specification.
+## Round 3 investigation controls
+
+Compare host clocks with the read-only alignment endpoint described in [API.md](API.md). Review clock jumps, service stops and missing records in the gaps endpoint. A gap is a reason to investigate. It does not establish intentional deletion.
+
+Every import remains in custody and search. Detections count a byte-identical capture only once when the parser, version, time zone and host hint match. The demo suppressions require pinned input hashes. Routine administrative network activity can be tagged separately by setting `CYBERTRACE_ADMIN_APPROVALS` before startup. Supply a local JSON array of up to 100 objects with unique `ticket`, exact `host`, `account`, lowercase `tool_sha256`, `dst_ip`, integer `dst_port`, `start_ms` and exclusive `expires_ms`. Both events must fall inside the approved window and agree on the account. Only explicit outbound traffic qualifies. Invalid settings leave the findings active.
+
+The [Round 3 rehearsal](../tests/ROUND3.md) includes an offline install test and an optional 100,000-event benchmark. Both use disposable cases.

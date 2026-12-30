@@ -3,6 +3,7 @@
 100% offline, deterministic, zero LLM/AI, zero mutations to Parquet or SQLite storage.
 Returns a JSON-serializable {nodes, edges, summary} structure ready for React Flow / Cytoscape.js.
 """
+from collections import defaultdict
 from datetime import datetime, timezone
 from uuid import UUID, uuid5
 
@@ -52,24 +53,23 @@ def _fetch_event_details(db, event_ids):
     if not event_ids:
         return {}
     sorted_ids = sorted(set(event_ids))
-    placeholders = ",".join("?" for _ in sorted_ids)
     rows = db.execute(
-        f"""SELECT n.event_id, n.source_file_id, n.class_uid, n.activity_id, n.status_id,
+        """SELECT n.event_id, n.source_file_id, n.class_uid, n.activity_id, n.status_id,
                    n.time, n.host, n.actor_user, n.process_parent, n.process_entity_id,
                    n.file_hash_sha256,
                    json_extract_string(n.metadata, '$.target_user') AS target_user,
                    json_extract_string(n.metadata, '$.process_basename') AS process_basename,
-                   json_extract_string(n.metadata, '$.src_ip') AS src_ip,
-                   json_extract_string(n.metadata, '$.dst_ip') AS dst_ip,
-                   json_extract_string(n.metadata, '$.dst_port') AS dst_port,
-                   json_extract_string(n.metadata, '$.path') AS path,
+                   coalesce(nullif(n.metadata->>'src_ip', ''), nullif(n.metadata->>'IpAddress', ''), nullif(n.metadata->>'SourceIp', '')) AS src_ip,
+                   coalesce(nullif(n.metadata->>'dst_ip', ''), nullif(n.metadata->>'DestinationIp', '')) AS dst_ip,
+                   coalesce(nullif(n.metadata->>'dst_port', ''), nullif(n.metadata->>'DestinationPort', '')) AS dst_port,
+                   coalesce(nullif(n.metadata->>'path', ''), nullif(n.metadata->>'TargetFilename', '')) AS path,
                    json_extract_string(n.metadata, '$.operation') AS operation,
                    json_extract_string(n.metadata, '$.session') AS session_id,
                    r.sha256
             FROM normalized_events n
             JOIN raw_events r USING (event_id, source_file_id)
-            WHERE n.event_id IN ({placeholders})""",
-        sorted_ids,
+            WHERE n.event_id = ANY(?)""",
+        [sorted_ids],
     ).fetchall()
     cols = [desc[0] for desc in db.description]
     return {row[0]: dict(zip(cols, row)) for row in rows}
@@ -94,6 +94,16 @@ def build_attack_graph(db, corr_result, gap_result, *, include_suppressed=False)
             witness_ids.add(ref["event_id"])
 
     event_map = _fetch_event_details(db, witness_ids)
+    instances = defaultdict(set)
+    for event_id, event in event_map.items():
+        if event["class_uid"] == 1007:
+            instances[(event["host"], event["process_entity_id"])].add(event_id)
+
+    def process_node(host, entity, event_id):
+        base = f"process:{host}:{entity}"
+        if entity in (None, "", "unknown") or len(instances[host, entity]) > 1:
+            return f"{base}:{event_id}"
+        return base
 
     # 1. Populate graph from correlated findings.
     for f in findings:
@@ -105,14 +115,14 @@ def build_attack_graph(db, corr_result, gap_result, *, include_suppressed=False)
         if host_nid:
             _add_node(g, host_nid, "Host", host, {"host": host})
 
-        if rule_id == "brute_force_then_success":
-            target_user = params.get("target_user") or "unknown"
-            user_nid = f"user:{target_user}"
-            _add_node(g, user_nid, "User", target_user, {"account": target_user})
+        if rule_id in ("brute_force_then_success", "failed_logins_across_accounts"):
             for ref in refs:
                 ev = event_map.get(ref["event_id"], {})
+                target_user = ev.get("target_user") or params.get("target_user") or "unknown"
+                user_nid = f"user:{target_user}"
+                _add_node(g, user_nid, "User", target_user, {"account": target_user})
                 t = ev.get("time")
-                src_ip = ev.get("src_ip") or params.get("src_ip")
+                src_ip = ev.get("src_ip")
                 is_success = ref.get("role") == "successful_login"
                 rel = "AUTHENTICATED_AS" if is_success else "FAILED_LOGIN"
                 meta = {"finding_id": f["finding_id"], "rule_id": rule_id, "role": ref.get("role")}
@@ -128,7 +138,8 @@ def build_attack_graph(db, corr_result, gap_result, *, include_suppressed=False)
             proc_eid = params.get("process_entity_id") or "unknown"
             proc_base = params.get("process_basename") or proc_eid
             user_nid = f"user:{principal}"
-            proc_nid = f"process:{host}:{proc_eid}"
+            launch = next(r["event_id"] for r in refs if r["role"] == "interpreter_launch")
+            proc_nid = process_node(host, proc_eid, launch)
             _add_node(g, user_nid, "User", principal, {"account": principal})
             _add_node(g, proc_nid, "Process", proc_base, {
                 "host": host, "process_entity_id": proc_eid, "process_basename": proc_base,
@@ -149,7 +160,8 @@ def build_attack_graph(db, corr_result, gap_result, *, include_suppressed=False)
             proc_eid = params.get("process_entity_id") or "unknown"
             proc_base = params.get("process_basename") or proc_eid
             path = params.get("path") or params.get("file_hash_sha256") or "unknown"
-            proc_nid = f"process:{host}:{proc_eid}"
+            writer = next(r["event_id"] for r in refs if r["role"] == "writer_process")
+            proc_nid = process_node(host, proc_eid, writer)
             file_nid = f"file:{host}:{path}"
             _add_node(g, proc_nid, "Process", proc_base, {
                 "host": host, "process_entity_id": proc_eid, "process_basename": proc_base,
@@ -166,14 +178,14 @@ def build_attack_graph(db, corr_result, gap_result, *, include_suppressed=False)
                 elif ref.get("role") == "staged_execution":
                     exec_eid = ev.get("process_entity_id") or params.get("executed_process_entity_id")
                     exec_base = ev.get("process_basename") or exec_eid
-                    exec_nid = f"process:{host}:{exec_eid}"
+                    exec_nid = process_node(host, exec_eid, ref["event_id"])
                     _add_node(g, exec_nid, "Process", exec_base, {
                         "host": host, "process_entity_id": exec_eid, "process_basename": exec_base,
                         "file_hash_sha256": ev.get("file_hash_sha256"),
                     })
                     _add_edge(g, file_nid, exec_nid, "EXECUTED_ARTIFACT", ref["event_id"], ref["sha256"], t, meta)
                     parent_eid = ev.get("process_parent")
-                    if parent_eid:
+                    if parent_eid and len(instances[host, parent_eid]) == 1:
                         parent_nid = f"process:{host}:{parent_eid}"
                         if parent_nid in g:
                             _add_edge(g, parent_nid, exec_nid, "SPAWNED", ref["event_id"], ref["sha256"], t, meta)
@@ -184,7 +196,8 @@ def build_attack_graph(db, corr_result, gap_result, *, include_suppressed=False)
             dst_ip = params.get("dst_ip") or "unknown"
             dst_port = params.get("dst_port")
             net_label = f"{dst_ip}:{dst_port}" if dst_port else dst_ip
-            proc_nid = f"process:{host}:{proc_eid}"
+            source = next(r["event_id"] for r in refs if r["role"] == "source_process")
+            proc_nid = process_node(host, proc_eid, source)
             net_nid = f"network:{net_label}"
             _add_node(g, proc_nid, "Process", proc_base, {
                 "host": host, "process_entity_id": proc_eid, "process_basename": proc_base,
@@ -220,7 +233,7 @@ def build_attack_graph(db, corr_result, gap_result, *, include_suppressed=False)
             _add_node(g, host_nid, "Host", host, {"host": host})
             for ref in gap.get("evidence_refs", []):
                 ev = event_map.get(ref["event_id"], {})
-                t = ev.get("time") if ev.get("time") is not None else gap.get("start_ms")
+                t = ev.get("time")
                 _add_edge(
                     g, gap_nid, host_nid, "LOG_GAP_AT",
                     ref["event_id"], ref["sha256"], t,

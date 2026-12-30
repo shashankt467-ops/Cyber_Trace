@@ -1,5 +1,69 @@
 # FastAPI contract · v1
 
+## Running API
+
+One process serves one case. The dashboard uses `default` or the sealed bundle ID.
+All routes require a bearer token. The synthetic preview mounts the API under
+`/api` and blocks writes. An open case can be investigated without sealing.
+
+| Method and path | Inputs |
+|---|---|
+| POST `/ingest` | Multipart `files[]`, `origin`, `transfer_method`, optional `source_tz` and `host_hint` |
+| POST `/seal` | JSON `source_file_ids` array covering every source |
+| GET `/manifest` | Sealed cases only |
+| GET `/events/{event_id}` and GET `/events/{event_id}/raw` | UUID for normalized data or original bytes |
+| POST `/verify` | Optional JSON `bundle_sha256`. Successful verification appends a checkpoint |
+| POST `/cases/{case_id}/alignment` | Read-only clock comparison on the core API. See below. |
+| GET `/cases/{case_id}/triage` | Optional `host`, `account`, `behavior`, account `offset`, `limit` (1–200, default 50) |
+| POST `/cases/{case_id}/explore` | JSON filters `text`, `host`, `account`, `behavior`, `code`, `class_uid`, `from_ms` inclusive, `to_ms` exclusive, `review_only`, `offset`, `limit` (1–100) |
+| GET `/cases/{case_id}/gaps` | Optional `kind`, `host` |
+| GET `/cases/{case_id}/correlations` | Optional `attack_type`, `account`, `host`, `include_suppressed`, `rule_id`, `disposition` |
+| GET `/cases/{case_id}/graph` | Optional `include_suppressed` |
+| GET `/cases/{case_id}/dashboard` | One read of custody, gaps, correlations and active graph. Optional `include_suppressed` applies to correlations only. |
+| GET `/cases/{case_id}/report` | `format=json`, `md`, `markdown` or `csv` |
+
+### Compare clocks on the core API
+
+Send `host`, `reference_host`, `from_ms` (inclusive), `to_ms` (exclusive) and `uncertainty_ms` as JSON. Use a stable interval on the original clocks and include clock precision and expected transport error in the bound. Supply `offset_ms` (reference minus observed) or omit it for the median difference of 3–256 unique shared `request_id` pairs. The server rejects conflicting anchors, clock changes and observed boot boundaries. Optional `tolerance_ms` defaults to 250. Page with `offset` and `limit` (1–500).
+
+The response includes record hashes, the applied correction, residual error and anchor witnesses. Adjacent events with overlapping bounds receive `ORDER_UNCERTAIN` even across pages. This comparison leaves evidence and automatic rule results unchanged. The static preview only forwards POST requests for exploration.
+
+### Classify before investigating
+
+1. Call `GET /cases/default/triage` to count records by domain and observed behavior without running any detectors. Each event contributes once. Counts include undated and unattributed events. Only the list of named accounts is paginated. Each profile shows counts and first and last UTC milliseconds by role and behavior.
+2. Use `GET /cases/default/triage?behavior=failed_login` to list login targets. For the synthetic case, send `{"account":"LAB\\alex","behavior":"failed_login"}` to `POST /cases/default/explore` to inspect the five records and their hashes. First-seen checks retain the full case history.
+3. Run `GET /cases/default/correlations?attack_type=credential_access&account=LAB%5Calex` to check for failures followed by success. The response includes `rules_evaluated` and `scope.candidate_events`. This counts records passed to the selected rules, excluding work needed to read, classify and integrity-check the case.
+
+| Attack type | Evidence considered |
+|---|---|
+| `credential_access` | Failed and successful logins for the target account |
+| `password_spray` | Failed logins across distinct accounts from one source IP. Shared gateways can explain this pattern. |
+| `script_execution` | Successful login and a nearby interpreter launch |
+| `file_activity` | Writer process, file change and possible subsequent execution |
+| `network_activity` | Process and linked connection, excluding known inbound flows |
+| `service_restart` | Host shutdown and startup used for benign context |
+
+Account matching uses exact login targets when present and otherwise the recorded actor.
+A login target may be a victim. Activity counts alone do not identify an attacker.
+For process investigations, the account selects the initiating process. Related files,
+connections and executions can have different or missing accounts. Host restarts
+are excluded from account-scoped runs. Filters intersect, and an unfiltered request
+runs all rules. The graph and report continue to cover the whole case.
+
+### Coverage
+
+For volume analysis, the collector marks each event in a complete stream with
+`coverage_complete=true`. The baseline covers ten minutes per file, host and
+channel or class. A flow can declare `process_coverage="complete"` when process
+starts were collected for its host and boot. Both are collector assertions.
+Missing records are review leads and do not prove deletion.
+
+## Design targets
+
+The remaining sections describe the original blueprint. Run-based endpoints,
+calibration requests and recovery options are future work. Use the routes above
+for the current offline application.
+
 Literal paths below, no prefix. One local case per process. Synchronous bounded requests, JSON UTF-8 unless specified. IDs are UUIDs, timestamps are UTC epoch milliseconds, hashes are 64 lowercase hex characters. Reject extra inputs, duplicate JSON keys, unknown IDs and client-supplied paths, SQL, templates, URLs or claim prose. Require a per-session bearer token, trusted loopback Host and same-origin browser requests, no wildcard CORS. Derive operator from session. Use a write lock and a consistent snapshot for seal, run, verification and export.
 
 | Method and path | Input | Success |
